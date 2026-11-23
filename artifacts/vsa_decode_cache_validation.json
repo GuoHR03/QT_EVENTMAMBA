@@ -1,0 +1,33 @@
+{
+  "scope": "VSA decoding only; cached timings exclude one-time initialization",
+  "models": {
+    "pointnet_vsa": {
+      "mode": "basic",
+      "reference_samples": 5,
+      "cached_vs_original_max_abs_error": 0.0,
+      "uncached_median_us": 296.89000046346337,
+      "cached_median_us": 86.55799960251898
+    },
+    "pointnet2_ball_vsa": {
+      "mode": "basic",
+      "reference_samples": 5,
+      "cached_vs_original_max_abs_error": 0.0,
+      "uncached_median_us": 296.5550002409145,
+      "cached_median_us": 87.25349965970963
+    },
+    "pointnet2_knn_complete": {
+      "mode": "complete",
+      "reference_samples": 5,
+      "cached_vs_original_max_abs_error": 0.0,
+      "uncached_median_us": 684.7530003869906,
+      "cached_median_us": 455.79299970995635
+    },
+    "pointnet2_fused_vsa": {
+      "mode": "basic",
+      "reference_samples": 5,
+      "cached_vs_original_max_abs_error": 0.0,
+      "uncached_median_us": 297.1550001529977,
+      "cached_median_us": 91.57399996183813
+    }
+  }
+}

@@ -1,4 +1,4 @@
-from threading import Lock
+from threading import RLock
 
 import numpy as np
 
@@ -14,7 +14,7 @@ class EventFrameRenderer(FrameRenderer):
         self.height = int(height)
         self.frame_callback = frame_callback
         self.palette_type = palette_type
-        self._lock = Lock()
+        self._lock = RLock()
         self._set_palette_colors(palette_type)
         self._closed = False
 
@@ -65,6 +65,18 @@ class EventFrameRenderer(FrameRenderer):
         if self._closed:
             return False
         return True
+
+    def snapshot_state(self):
+        with self._lock:
+            return self.palette_type, self.background, self.positive, self.negative
+
+    def configuration_transaction(self):
+        return self._lock
+
+    def restore_state(self, snapshot):
+        with self._lock:
+            if not self._closed:
+                self.palette_type, self.background, self.positive, self.negative = snapshot
 
     def close(self):
         with self._lock:

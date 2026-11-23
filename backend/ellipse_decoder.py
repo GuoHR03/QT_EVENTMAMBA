@@ -1,77 +1,88 @@
-"""NumPy implementation of the ellipse VSA decoder used at inference time."""
-
+"""NumPy decoders matching Pointnet-eye's basic and complete VSA training."""
 import numpy as np
 
 
-def decode_ellipse_vsa(predict_vector, matrix_a):
-    vector = np.asarray(predict_vector, dtype=np.float32)
-    matrix = np.asarray(matrix_a, dtype=np.float32)
-    if vector.ndim == 1:
-        vector = vector[None]
-    if vector.ndim != 2 or vector.shape[1] % 2:
-        raise ValueError(f"Ellipse VSA output must be [B, 2D], got {vector.shape}")
-    dimension = vector.shape[1] // 2
-    if matrix.shape != (2, dimension):
-        raise ValueError(
-            f"matrix_A must have shape (2, {dimension}), got {matrix.shape}"
-        )
+class EllipseVsaDecoder:
+    """Own one model's fixed encoding matrix and its two decoding inverses."""
 
-    real_part, imag_part = np.split(vector, 2, axis=1)
-    magnitude = np.sqrt(real_part * real_part + imag_part * imag_part)
-    phase = np.arctan2(imag_part, real_part)
-    position = phase @ (np.float32(0.01) * matrix.T)
+    def __init__(self, matrix_a, bessel_scale=4.0, mode="basic"):
+        matrix = np.array(matrix_a, dtype=np.float32, copy=True)
+        if matrix.ndim != 2 or matrix.shape[0] != 2 or matrix.shape[1] == 0:
+            raise ValueError(f"matrix_A must have shape (2, D), got {matrix.shape}")
+        if mode not in ("basic", "complete"):
+            raise ValueError(f"Unknown VSA decoding mode: {mode}")
+        if not np.isfinite(bessel_scale) or bessel_scale <= 0:
+            raise ValueError("bessel_scale must be finite and positive")
+        if not np.isfinite(matrix).all():
+            raise ValueError("VSA matrix must be finite")
+        self._mode = mode
+        self._bessel_scale = bessel_scale
+        self._matrix = matrix
+        self._position_inverse = np.linalg.pinv(matrix)
+        x, y = matrix
+        design = np.stack((x*x, 2*x*y, y*y), axis=1)
+        self._shape_inverse = np.linalg.pinv(design).T
+        # Keep model-owned caches independent of later caller mutations.
+        for array in (self._matrix, self._position_inverse, self._shape_inverse):
+            array.setflags(write=False)
 
-    clipped = np.clip(magnitude, np.float32(0.0), np.float32(1.0))
-    z_value = np.float32(1.0) - clipped
-    inverse_j0 = (
-        np.float32(2.0)
-        * np.sqrt(z_value)
-        * (
-            np.float32(1.0)
-            + np.float32(0.125) * z_value
-            + np.float32(13.0 / 384.0) * z_value * z_value
-        )
-        / np.float32(10.0)
-    )
+    def decode(self, predict_vector):
+        vector = np.asarray(predict_vector, dtype=np.float32)
+        if vector.ndim == 1:
+            vector = vector[None]
+        if vector.ndim != 2 or vector.shape[1] % 2:
+            raise ValueError(f"Ellipse VSA output must be [B, 2D], got {vector.shape}")
+        matrix = self._matrix
+        if matrix.shape != (2, vector.shape[1] // 2):
+            raise ValueError(f"matrix_A must have shape (2, {vector.shape[1] // 2}), got {matrix.shape}")
+        if not np.isfinite(vector).all():
+            raise ValueError("VSA output must be finite")
+        mode, bessel_scale = self._mode, self._bessel_scale
+        real, imag = np.split(vector, 2, axis=1)
+        magnitude = np.hypot(real, imag)
+        position = np.arctan2(imag, real) @ self._position_inverse
+        x, y = matrix
+        inverse = self._shape_inverse
+        if mode == "basic":
+            z = np.maximum(1 - np.clip(magnitude, 0, 1), np.float32(1e-8))
+            inverse_j0 = 2 * np.sqrt(z) * (1 + .125*z + (47.0/1152.0)*z*z)
+            coefficients = ((inverse_j0 / bessel_scale)**2) @ inverse
+            return _parameters(position, coefficients, bessel_scale, complete=False)
+        observed = np.maximum(1 - magnitude, 0)
+        fourth = np.zeros_like(observed)
+        for iteration in range(4):
+            coefficients = np.maximum(observed - fourth, 0) @ inverse
+            parameters = _parameters(position, coefficients, bessel_scale, complete=True)
+            if iteration == 3:
+                return parameters
+            a, b, angle = (parameters[:, i:i+1] for i in (2, 3, 4))
+            q1 = np.cos(angle)*x + np.sin(angle)*y
+            q2 = np.cos(angle)*y - np.sin(angle)*x
+            z_squared = bessel_scale**2 * (a*a*q1*q1 + b*b*q2*q2)
+            directional = bessel_scale**2 * (a*a*q1*q1 - b*b*q2*q2)
+            ratio = b / np.maximum(a, np.finfo(np.float32).eps)
+            gamma = (1 - ratio) / (1 + ratio)
+            fourth = -z_squared*z_squared/64 + gamma*z_squared*directional/96
 
-    x_coords = matrix[0]
-    y_coords = matrix[1]
-    phi = np.stack(
-        (x_coords * x_coords, 2 * x_coords * y_coords, y_coords * y_coords),
-        axis=1,
-    )
-    decoded = []
-    for batch_index in range(vector.shape[0]):
-        coefficients = np.linalg.lstsq(
-            phi,
-            (inverse_j0[batch_index] ** 2)[:, None],
-            rcond=None,
-        )[0].reshape(-1)
-        ellipse_matrix = np.asarray(
-            [
-                [coefficients[0], coefficients[1]],
-                [coefficients[1], coefficients[2]],
-            ],
-            dtype=np.float32,
-        )
-        eigenvalues, eigenvectors = np.linalg.eigh(ellipse_matrix)
-        semi_minor = np.sqrt(max(abs(float(eigenvalues[0])), 1e-8))
-        semi_major = np.sqrt(max(abs(float(eigenvalues[1])), 1e-8))
-        major_vector = eigenvectors[:, 1]
-        if major_vector[0] < 0:
-            major_vector = -major_vector
-        angle = float(np.arctan2(major_vector[1], major_vector[0]))
-        if abs(semi_major - semi_minor) < 1e-4:
-            angle = 0.0
-        if angle > np.pi / 2 - 1e-5:
-            angle -= np.pi
-        decoded.append(
-            [
-                float(position[batch_index, 0]),
-                float(position[batch_index, 1]),
-                semi_major,
-                semi_minor,
-                angle,
-            ]
-        )
-    return np.asarray(decoded, dtype=np.float32)
+
+def decode_ellipse_vsa(predict_vector, matrix_a, bessel_scale=4.0, mode="basic"):
+    """One-shot decoding; runtime predictors retain an EllipseVsaDecoder."""
+    return EllipseVsaDecoder(matrix_a, bessel_scale=bessel_scale, mode=mode).decode(predict_vector)
+
+
+def _parameters(position, coefficients, bessel_scale, complete):
+    m11, m12, m22 = coefficients.T
+    trace = (m11 + m22) * .5
+    radius = np.sqrt(np.maximum(((m11-m22)*.5)**2 + m12*m12, 1e-12))
+    small = np.maximum(trace - radius, 1e-8)
+    large = np.maximum(trace + radius, 1e-8)
+    if complete:
+        scale = 1 + np.clip(small/large, 0, 1)
+        ratio = np.clip(2*np.sqrt(scale)*np.cos(np.arccos(-1/np.sqrt(scale))/3) - 1, 0, 1)
+        a = np.sqrt(8*large*(1+ratio)/(bessel_scale**2*(1+3*ratio)))
+        b = a*ratio
+    else:
+        a, b = np.sqrt(large), np.sqrt(small)
+    angle = .5*np.arctan2(2*m12, m11-m22)
+    angle = np.where(np.abs(a-b) < 1e-4, 0, angle)
+    return np.column_stack((position, a, b, angle)).astype(np.float32)

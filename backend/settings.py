@@ -24,9 +24,9 @@ ENV_BACKEND_READY_TIMEOUT_S = "EVENTMAMBA_BACKEND_READY_TIMEOUT_S"
 DEFAULT_INFERENCE_RUNTIME = "windows"
 DEFAULT_WINDOWS_PYTHON = ".venv-onnx-win/Scripts/python.exe"
 DEFAULT_WINDOWS_BACKEND_EXECUTABLE = "backend_runtime/UI_Event_Backend.exe"
-DEFAULT_CENTER_ONNX_MODEL = "artifacts/eventmamba_center_native_fps.onnx"
-DEFAULT_ELLIPSE_ONNX_MODEL = "artifacts/eventmamba_ellipse_native_fps.onnx"
-DEFAULT_ELLIPSE_MATRIX = "artifacts/eventmamba_ellipse_matrix_A.npy"
+DEFAULT_CENTER_ONNX_MODEL = "artifacts/eventmamba_center.onnx"
+DEFAULT_ELLIPSE_ONNX_MODEL = "artifacts/pointnet2_fused_vsa.onnx"
+DEFAULT_ELLIPSE_MATRIX = ""
 DEFAULT_SELECTIVE_SCAN_DLL = (
     "native/selective_scan_ort/bin/eventmamba_selective_scan.dll"
 )

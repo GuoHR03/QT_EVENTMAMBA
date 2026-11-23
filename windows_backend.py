@@ -40,7 +40,7 @@ def main():
     parser = argparse.ArgumentParser(description="EventMamba Windows ONNX backend")
     parser.add_argument("--center-model", required=True)
     parser.add_argument("--ellipse-model", required=True)
-    parser.add_argument("--ellipse-matrix", required=True)
+    parser.add_argument("--ellipse-matrix", default="", help="Deprecated; PointNet embeds decoding assets")
     parser.add_argument("--custom-op-library", required=True)
     parser.add_argument(
         "--initial-mode",

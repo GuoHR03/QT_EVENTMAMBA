@@ -1,38 +1,48 @@
 """Present event frames and keep viewport geometry out of MainWindow."""
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Callable, Optional, Protocol, Tuple
+
+import numpy as np
 
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtWidgets import QLabel, QWidget
 
+from .controller_ports import SourceController
 from .prediction_overlay import draw_prediction
+from .prediction_state import PredictionState
+from .settings import AppSettings
 from .ui_status import source_display_name
 from .view_state import source_is_file
 
 
+class FrameOverlay(Protocol):
+    def draw(self, image: QImage, timestamp: int, width: int, height: int) -> object: ...
+
+
 @dataclass(frozen=True)
 class EventViewportPorts:
-    controller: Any
-    predictions: Any
-    settings: Any
-    camera_image_label: Any
-    source_status_label: Any
-    camera_viewport_widget: Any
-    viewer_header_widget: Any
-    playback_progress_widget: Any
-    input_file_label: Any
-    set_status_chip: Callable[[Any, str, str], None]
-    frame_overlays: tuple = ()
+    controller: SourceController
+    predictions: PredictionState
+    settings: AppSettings
+    camera_image_label: QLabel
+    source_status_label: QLabel
+    camera_viewport_widget: QWidget
+    viewer_header_widget: QWidget
+    playback_progress_widget: QWidget
+    input_file_label: QLabel
+    set_status_chip: Callable[[QLabel, str, str], None]
+    frame_overlays: Tuple[FrameOverlay, ...] = ()
 
 
 class EventViewportPresenter:
-    def __init__(self, ports):
+    def __init__(self, ports: EventViewportPorts):
         self.ports = ports
-        self.frame_size = None
-        self.input_file_display_name = None
+        self.frame_size: Optional[Tuple[int, int]] = None
+        self.input_file_display_name: Optional[str] = None
 
-    def display_image(self, cv_img, img_timestamp):
+    def display_image(self, cv_img: np.ndarray, img_timestamp: int) -> None:
         ports = self.ports
         if hasattr(cv_img, "flags") and not cv_img.flags["C_CONTIGUOUS"]:
             cv_img = cv_img.copy()
@@ -88,7 +98,7 @@ class EventViewportPresenter:
             )
         ports.camera_image_label.setPixmap(pixmap)
 
-    def elide_input_file_name(self):
+    def elide_input_file_name(self) -> None:
         ports = self.ports
         if self.input_file_display_name is None:
             return
@@ -103,13 +113,13 @@ class EventViewportPresenter:
         )
         ports.input_file_label.setText(display_text)
 
-    def reset_frame_size(self):
+    def reset_frame_size(self) -> None:
         self.frame_size = None
 
-    def set_input_file_display_name(self, name):
+    def set_input_file_display_name(self, name: str) -> None:
         self.input_file_display_name = str(name)
 
-    def fit(self):
+    def fit(self) -> None:
         ports = self.ports
         available = ports.camera_viewport_widget.contentsRect().size()
         if available.width() <= 0 or available.height() <= 0:

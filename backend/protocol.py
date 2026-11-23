@@ -17,7 +17,8 @@ def make_error_response(message, **extra):
     return payload
 
 
-def make_prediction_response(values, cropped=True, mode=None, inference_ms=None):
+def make_prediction_response(values, cropped=True, mode=None, inference_ms=None, stage_ms=None,
+                             execution=None):
     response = {
         "msg_type": PREDICTION_RESPONSE,
         "values": list(values),
@@ -26,4 +27,8 @@ def make_prediction_response(values, cropped=True, mode=None, inference_ms=None)
     }
     if inference_ms is not None:
         response["inference_ms"] = max(0.0, float(inference_ms))
+    if stage_ms is not None:
+        response["stage_ms"] = dict(stage_ms)
+    if execution is not None:
+        response["execution"] = dict(execution)
     return response

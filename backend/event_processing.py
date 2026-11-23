@@ -241,6 +241,7 @@ def build_inference_payload(
     if len(x_norm) > target_points:
         random_choice = rng.choice if rng is not None else np.random.choice
         indices = random_choice(len(x_norm), target_points, replace=False)
+        indices.sort()
         x_norm = x_norm[indices]
         y_norm = y_norm[indices]
         t_norm = t_norm[indices]

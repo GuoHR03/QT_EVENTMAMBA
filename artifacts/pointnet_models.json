@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "pointnet_direct",
+      "label": "pointnet_direct",
+      "description": "PointNet 直接回归",
+      "mode": "ellipse",
+      "path": "artifacts/pointnet_direct.onnx",
+      "script": "backend/models/pointnet/pointnet_direct.py",
+      "weights": "checkpoint/pointnet_direct/pointnet_direct.pth",
+      "training_script": "checkpoint/pointnet_direct/train_pointnet_direct.py",
+      "source_run": "pointnet_direct",
+      "source_checkpoint": "IOUbest_checkpoint.pth"
+    },
+    {
+      "id": "pointnet_vsa",
+      "label": "pointnet_vsa",
+      "description": "PointNet VSA Basic",
+      "mode": "ellipse",
+      "path": "artifacts/pointnet_vsa.onnx",
+      "script": "backend/models/pointnet/pointnet_vsa.py",
+      "weights": "checkpoint/pointnet_vsa/pointnet_vsa.pth",
+      "training_script": "checkpoint/pointnet_vsa/train_pointnet_vsa.py",
+      "source_run": "pointnet_vsa",
+      "source_checkpoint": "IOUbest_checkpoint.pth"
+    },
+    {
+      "id": "pointnet2_ball_vsa",
+      "label": "pointnet2_ball_vsa",
+      "description": "PointNet++ 球邻域 VSA Basic",
+      "mode": "ellipse",
+      "path": "artifacts/pointnet2_ball_vsa.onnx",
+      "script": "backend/models/pointnet/pointnet2_ball_vsa.py",
+      "weights": "checkpoint/pointnet2_ball_vsa/pointnet2_ball_vsa.pth",
+      "training_script": "checkpoint/pointnet2_ball_vsa/train_pointnet2_ball_vsa.py",
+      "source_run": "pointnet2_vsa",
+      "source_checkpoint": "IOUbest_checkpoint.pth"
+    },
+    {
+      "id": "pointnet2_knn_direct",
+      "label": "pointnet2_knn_direct",
+      "description": "PointNet++ KNN 直接回归",
+      "mode": "ellipse",
+      "path": "artifacts/pointnet2_knn_direct.onnx",
+      "script": "backend/models/pointnet/pointnet2_knn_direct.py",
+      "weights": "checkpoint/pointnet2_knn_direct/pointnet2_knn_direct.pth",
+      "training_script": "checkpoint/pointnet2_knn_direct/train_pointnet2_knn_direct.py",
+      "source_run": "pointnet2_knn_direct",
+      "source_checkpoint": "IOUbest_checkpoint.pth"
+    },
+    {
+      "id": "pointnet2_knn_complete",
+      "label": "pointnet2_knn_complete",
+      "description": "PointNet++ KNN VSA Complete",
+      "mode": "ellipse",
+      "path": "artifacts/pointnet2_knn_complete.onnx",
+      "script": "backend/models/pointnet/pointnet2_knn_complete.py",
+      "weights": "checkpoint/pointnet2_knn_complete/pointnet2_knn_complete.pth",
+      "training_script": "checkpoint/pointnet2_knn_complete/train_pointnet2_knn_complete.py",
+      "source_run": "pointnet2_knn_vsa_complete",
+      "source_checkpoint": "IOUbest_checkpoint.pth"
+    },
+    {
+      "id": "pointnet2_fused_vsa",
+      "label": "pointnet2_fused_vsa",
+      "description": "PointNet++ Anchor + Fused VSA",
+      "mode": "ellipse",
+      "path": "artifacts/pointnet2_fused_vsa.onnx",
+      "script": "backend/models/pointnet/pointnet2_fused_vsa.py",
+      "weights": "checkpoint/pointnet2_fused_vsa/pointnet2_fused_vsa.pth",
+      "training_script": "checkpoint/pointnet2_fused_vsa/train_pointnet2_fused_vsa.py",
+      "source_run": "pointnet2_knn_vsa_relative_norm_fused_pool",
+      "source_checkpoint": "IOUbest_checkpoint.pth"
+    }
+  ]
+}

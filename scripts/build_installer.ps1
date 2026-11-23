@@ -1,7 +1,8 @@
 param(
     [switch]$Clean,
     [switch]$SkipInstaller,
-    [switch]$PortableArchive
+    [switch]$PortableArchive,
+    [string]$BuildLogPath = "build/release_build.log"
 )
 
 $ErrorActionPreference = "Stop"
@@ -66,14 +67,9 @@ $MetavisionRuntimeFiles = @(
     "lib\metavision\hal\plugins\hal_plugin_prophesee.dll",
     "lib\metavision\hal\plugins\metavision_psee_hw_layer.dll"
 )
-$ArtifactNames = @(
-    "eventmamba_center_native_fps.onnx",
-    "eventmamba_ellipse_native_fps.onnx",
-    "eventmamba_ellipse_matrix_A.npy",
-    "eventmamba_ellipse_randla_native.onnx",
-    "eventmamba_ellipse_randla_matrix_A.npy",
-    "manifest.json"
-)
+$PointNetCatalog = Get-Content -LiteralPath (Join-Path $ArtifactSourceDir "pointnet_models.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$ArtifactNames = @("eventmamba_center.onnx", "pointnet_models.json", "models.md", "manifest.json")
+$ArtifactNames += @($PointNetCatalog.models | ForEach-Object { Split-Path -Leaf $_.path })
 
 function Assert-FileExists {
     param(
@@ -192,8 +188,6 @@ function Assert-InferenceArtifacts {
         [string]$CenterModel,
         [string]$EllipseModel,
         [string]$EllipseMatrix,
-        [string]$RandLAEllipseModel,
-        [string]$RandLAEllipseMatrix,
         [string]$CustomOpLibrary,
         [switch]$ProbeNativeFps
     )
@@ -203,8 +197,6 @@ function Assert-InferenceArtifacts {
         --center $CenterModel `
         --ellipse $EllipseModel `
         --matrix $EllipseMatrix `
-        --randla-ellipse $RandLAEllipseModel `
-        --randla-matrix $RandLAEllipseMatrix `
         --custom-op-library $CustomOpLibrary
     if ($LASTEXITCODE -ne 0) {
         throw "Inference artifact contract validation failed"
@@ -267,6 +259,10 @@ function Invoke-PackagedBackendSmoke {
         if ($LASTEXITCODE -ne 0) {
             throw "Staged native FPS operator probe failed"
         }
+        $process.Refresh()
+        if ($process.HasExited) {
+            throw "Packaged backend exited during startup (exit $($process.ExitCode)); see smoke logs below"
+        }
         & $BackendPython (Join-Path $ProjectRoot "tools\smoke_packaged_backend.py") `
             --port $port `
             --timeout-s 90
@@ -304,13 +300,23 @@ function Invoke-PyInstallerBuild {
     )
 
     Write-Host "==> Building $Label"
-    & $Python -m PyInstaller `
-        --noconfirm `
-        --clean `
-        --distpath $DistRoot `
-        --workpath $WorkPath `
-        $Spec
-    if ($LASTEXITCODE -ne 0) {
+    # Windows PowerShell treats redirected stderr as NativeCommandError.
+    # PyInstaller writes normal progress/warnings there; use its exit code
+    # for failure detection while preserving the caller's error preference.
+    $buildErrorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $Python -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --distpath $DistRoot `
+            --workpath $WorkPath `
+            $Spec 2>&1 | ForEach-Object { Write-Host "$_" }
+        $buildExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $buildErrorPreference
+    }
+    if ($buildExitCode -ne 0) {
         throw "$Label PyInstaller build failed"
     }
 }
@@ -390,11 +396,9 @@ Assert-PyInstaller $UiPython "UI environment"
 Assert-PyInstaller $BackendPython "Windows inference environment"
 
 Assert-InferenceArtifacts `
-    -CenterModel (Join-Path $ArtifactSourceDir "eventmamba_center_native_fps.onnx") `
-    -EllipseModel (Join-Path $ArtifactSourceDir "eventmamba_ellipse_native_fps.onnx") `
-    -EllipseMatrix (Join-Path $ArtifactSourceDir "eventmamba_ellipse_matrix_A.npy") `
-    -RandLAEllipseModel (Join-Path $ArtifactSourceDir "eventmamba_ellipse_randla_native.onnx") `
-    -RandLAEllipseMatrix (Join-Path $ArtifactSourceDir "eventmamba_ellipse_randla_matrix_A.npy") `
+    -CenterModel (Join-Path $ArtifactSourceDir "eventmamba_center.onnx") `
+    -EllipseModel (Join-Path $ArtifactSourceDir "pointnet2_knn_direct.onnx") `
+    -EllipseMatrix (Join-Path $ArtifactSourceDir "pointnet_models.json") `
     -CustomOpLibrary $NativeDllSource `
     -ProbeNativeFps
 
@@ -405,181 +409,205 @@ if ($Clean) {
     Remove-GeneratedPath (Join-Path $ProjectRoot "installer")
 }
 
-Invoke-PyInstallerBuild `
-    -Python $BackendPython `
-    -Spec $BackendSpec `
-    -WorkPath (Join-Path $BuildRoot "UI_Event_Backend") `
-    -Label "UI_Event_Backend"
+New-Item -ItemType Directory -Path $BuildRoot -Force | Out-Null
+$previousPyInstallerCache = $env:PYINSTALLER_CONFIG_DIR
+$env:PYINSTALLER_CONFIG_DIR = Join-Path $BuildRoot "pyinstaller-cache"
+$buildTranscriptStarted = $false
+try {
+    if ($BuildLogPath) {
+        $resolvedBuildLog = if ([IO.Path]::IsPathRooted($BuildLogPath)) {
+            [IO.Path]::GetFullPath($BuildLogPath)
+        } else {
+            [IO.Path]::GetFullPath((Join-Path $ProjectRoot $BuildLogPath))
+        }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $resolvedBuildLog) -Force | Out-Null
+        Start-Transcript -Path $resolvedBuildLog -Force | Out-Null
+        $buildTranscriptStarted = $true
+        Write-Host "==> Build log: $resolvedBuildLog"
+    }
 
-$backendExePath = Join-Path $BackendBundleDir "UI_Event_Backend.exe"
-Assert-FileExists $backendExePath "Windows backend executable"
-Assert-DirectoryExists (Join-Path $BackendBundleDir "_internal") "Windows backend runtime directory"
+    Invoke-PyInstallerBuild `
+        -Python $BackendPython `
+        -Spec $BackendSpec `
+        -WorkPath (Join-Path $BuildRoot "UI_Event_Backend") `
+        -Label "UI_Event_Backend"
 
-Invoke-PyInstallerBuild `
-    -Python $UiPython `
-    -Spec $UiSpec `
-    -WorkPath (Join-Path $BuildRoot "UI_Event") `
-    -Label "UI_Event"
+    $backendExePath = Join-Path $BackendBundleDir "UI_Event_Backend.exe"
+    Assert-FileExists $backendExePath "Windows backend executable"
+    Assert-DirectoryExists (Join-Path $BackendBundleDir "_internal") "Windows backend runtime directory"
 
-$uiExePath = Join-Path $UiBundleDir "UI_Event.exe"
-Assert-FileExists $uiExePath "UI executable"
-Assert-DirectoryExists (Join-Path $UiBundleDir "_internal") "UI runtime directory"
+    Invoke-PyInstallerBuild `
+        -Python $UiPython `
+        -Spec $UiSpec `
+        -WorkPath (Join-Path $BuildRoot "UI_Event") `
+        -Label "UI_Event"
 
-if (Test-Path -LiteralPath $BackendRuntimeDir) {
-    throw "Reserved staging directory already exists in the fresh UI bundle: $BackendRuntimeDir"
-}
+    $uiExePath = Join-Path $UiBundleDir "UI_Event.exe"
+    Assert-FileExists $uiExePath "UI executable"
+    Assert-DirectoryExists (Join-Path $UiBundleDir "_internal") "UI runtime directory"
 
-Write-Host "==> Staging Windows inference runtime"
-$resolvedBackendBundle = [System.IO.Path]::GetFullPath($BackendBundleDir).TrimEnd("\")
-$expectedBackendBundle = [System.IO.Path]::GetFullPath(
-    (Join-Path $DistRoot "UI_Event_Backend")
-).TrimEnd("\")
-if ($resolvedBackendBundle -ne $expectedBackendBundle) {
-    throw "Refusing to move an unexpected backend bundle: $resolvedBackendBundle"
-}
-Move-Item -LiteralPath $resolvedBackendBundle -Destination $BackendRuntimeDir
-if (Test-Path -LiteralPath $BackendBundleDir) {
-    throw "Backend staging left a duplicate bundle behind: $BackendBundleDir"
-}
+    if (Test-Path -LiteralPath $BackendRuntimeDir) {
+        throw "Reserved staging directory already exists in the fresh UI bundle: $BackendRuntimeDir"
+    }
 
-$artifactDestinationDir = Join-Path $UiBundleDir "artifacts"
-New-Item -ItemType Directory -Path $artifactDestinationDir -Force | Out-Null
-foreach ($artifactName in $ArtifactNames) {
-    Copy-Item `
-        -LiteralPath (Join-Path $ArtifactSourceDir $artifactName) `
-        -Destination (Join-Path $artifactDestinationDir $artifactName) `
-        -Force
-}
+    Write-Host "==> Staging Windows inference runtime"
+    $resolvedBackendBundle = [System.IO.Path]::GetFullPath($BackendBundleDir).TrimEnd("\")
+    $expectedBackendBundle = [System.IO.Path]::GetFullPath(
+        (Join-Path $DistRoot "UI_Event_Backend")
+    ).TrimEnd("\")
+    if ($resolvedBackendBundle -ne $expectedBackendBundle) {
+        throw "Refusing to move an unexpected backend bundle: $resolvedBackendBundle"
+    }
+    Move-Item -LiteralPath $resolvedBackendBundle -Destination $BackendRuntimeDir
+    if (Test-Path -LiteralPath $BackendBundleDir) {
+        throw "Backend staging left a duplicate bundle behind: $BackendBundleDir"
+    }
 
-$nativeDllDestination = Join-Path $UiBundleDir "native\selective_scan_ort\bin\eventmamba_selective_scan.dll"
-$nativeDllDestinationDir = Split-Path -Parent $nativeDllDestination
-New-Item -ItemType Directory -Path $nativeDllDestinationDir -Force | Out-Null
-Copy-Item -LiteralPath $NativeDllSource -Destination $nativeDllDestination -Force
+    $artifactDestinationDir = Join-Path $UiBundleDir "artifacts"
+    New-Item -ItemType Directory -Path $artifactDestinationDir -Force | Out-Null
+    foreach ($artifactName in $ArtifactNames) {
+        Copy-Item `
+            -LiteralPath (Join-Path $ArtifactSourceDir $artifactName) `
+            -Destination (Join-Path $artifactDestinationDir $artifactName) `
+            -Force
+    }
 
-Write-Host "==> Staging Metavision runtime"
-foreach ($runtimeFile in $MetavisionRuntimeFiles) {
-    $runtimeSource = Join-Path $MetavisionSdkRoot $runtimeFile
-    $runtimeDestination = Join-Path $MetavisionDestinationRoot $runtimeFile
-    New-Item `
-        -ItemType Directory `
-        -Path (Split-Path -Parent $runtimeDestination) `
-        -Force |
-        Out-Null
-    Copy-Item `
-        -LiteralPath $runtimeSource `
-        -Destination $runtimeDestination `
-        -Force
-}
+    $nativeDllDestination = Join-Path $UiBundleDir "native\selective_scan_ort\bin\eventmamba_selective_scan.dll"
+    $nativeDllDestinationDir = Split-Path -Parent $nativeDllDestination
+    New-Item -ItemType Directory -Path $nativeDllDestinationDir -Force | Out-Null
+    Copy-Item -LiteralPath $NativeDllSource -Destination $nativeDllDestination -Force
 
-$requiredBundleFiles = @(
-    $uiExePath,
-    (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe"),
-    (Join-Path $artifactDestinationDir "eventmamba_center_native_fps.onnx"),
-    (Join-Path $artifactDestinationDir "eventmamba_ellipse_native_fps.onnx"),
-    (Join-Path $artifactDestinationDir "eventmamba_ellipse_matrix_A.npy"),
-    (Join-Path $artifactDestinationDir "eventmamba_ellipse_randla_native.onnx"),
-    (Join-Path $artifactDestinationDir "eventmamba_ellipse_randla_matrix_A.npy"),
-    (Join-Path $artifactDestinationDir "manifest.json"),
-    $nativeDllDestination,
-    (Join-Path $UiBundleDir "_internal\app\form.ui"),
-    (Join-Path $UiBundleDir "_internal\metavision_hal_internal.cp38-win_amd64.pyd"),
-    (Join-Path $UiBundleDir "_internal\metavision_sdk_base_internal.cp38-win_amd64.pyd"),
-    (Join-Path $UiBundleDir "_internal\metavision_sdk_base_paths_internal.cp38-win_amd64.pyd"),
-    (Join-Path $UiBundleDir "_internal\metavision_sdk_core_internal.cp38-win_amd64.pyd"),
-    (Join-Path $UiBundleDir "_internal\metavision_sdk_cv_internal.cp38-win_amd64.pyd")
-)
-foreach ($requiredFile in $requiredBundleFiles) {
-    Assert-FileExists $requiredFile "Required release file"
-}
-Assert-InferenceArtifacts `
-    -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center_native_fps.onnx") `
-    -EllipseModel (Join-Path $artifactDestinationDir "eventmamba_ellipse_native_fps.onnx") `
-    -EllipseMatrix (Join-Path $artifactDestinationDir "eventmamba_ellipse_matrix_A.npy") `
-    -RandLAEllipseModel (Join-Path $artifactDestinationDir "eventmamba_ellipse_randla_native.onnx") `
-    -RandLAEllipseMatrix (Join-Path $artifactDestinationDir "eventmamba_ellipse_randla_matrix_A.npy") `
-    -CustomOpLibrary $nativeDllDestination
-Assert-DirectoryExists (Join-Path $UiBundleDir "_internal\libs\bin") "Bundled Metavision release DLLs"
-Assert-DirectoryExists (Join-Path $BackendRuntimeDir "_internal") "Bundled Windows inference dependencies"
-foreach ($runtimeFile in $MetavisionRuntimeFiles) {
-    Assert-FileExists `
-        (Join-Path $MetavisionDestinationRoot $runtimeFile) `
-        "Staged Metavision runtime file"
-}
+    Write-Host "==> Staging Metavision runtime"
+    foreach ($runtimeFile in $MetavisionRuntimeFiles) {
+        $runtimeSource = Join-Path $MetavisionSdkRoot $runtimeFile
+        $runtimeDestination = Join-Path $MetavisionDestinationRoot $runtimeFile
+        New-Item `
+            -ItemType Directory `
+            -Path (Split-Path -Parent $runtimeDestination) `
+            -Force |
+            Out-Null
+        Copy-Item `
+            -LiteralPath $runtimeSource `
+            -Destination $runtimeDestination `
+            -Force
+    }
 
-$unexpectedSourceCopies = @(
-    (Join-Path $UiBundleDir "_internal\backend"),
-    (Join-Path $UiBundleDir "_internal\linux_backend.py"),
-    (Join-Path $UiBundleDir "_internal\windows_backend.py")
-)
-foreach ($unexpectedPath in $unexpectedSourceCopies) {
-    if (Test-Path -LiteralPath $unexpectedPath) {
-        throw "Source directory/file was copied into the frozen UI bundle: $unexpectedPath"
+    $requiredBundleFiles = @(
+        $uiExePath,
+        (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe"),
+        (Join-Path $artifactDestinationDir "eventmamba_center.onnx"),
+        (Join-Path $artifactDestinationDir "pointnet2_knn_direct.onnx"),
+        (Join-Path $artifactDestinationDir "pointnet_models.json"),
+        (Join-Path $artifactDestinationDir "manifest.json"),
+        $nativeDllDestination,
+        (Join-Path $UiBundleDir "_internal\app\form.ui"),
+        (Join-Path $UiBundleDir "_internal\metavision_hal_internal.cp38-win_amd64.pyd"),
+        (Join-Path $UiBundleDir "_internal\metavision_sdk_base_internal.cp38-win_amd64.pyd"),
+        (Join-Path $UiBundleDir "_internal\metavision_sdk_base_paths_internal.cp38-win_amd64.pyd"),
+        (Join-Path $UiBundleDir "_internal\metavision_sdk_core_internal.cp38-win_amd64.pyd"),
+        (Join-Path $UiBundleDir "_internal\metavision_sdk_cv_internal.cp38-win_amd64.pyd")
+    )
+    foreach ($requiredFile in $requiredBundleFiles) {
+        Assert-FileExists $requiredFile "Required release file"
+    }
+    Assert-InferenceArtifacts `
+        -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center.onnx") `
+        -EllipseModel (Join-Path $artifactDestinationDir "pointnet2_knn_direct.onnx") `
+        -EllipseMatrix (Join-Path $artifactDestinationDir "pointnet_models.json") `
+        -CustomOpLibrary $nativeDllDestination
+    Assert-DirectoryExists (Join-Path $UiBundleDir "_internal\libs\bin") "Bundled Metavision release DLLs"
+    Assert-DirectoryExists (Join-Path $BackendRuntimeDir "_internal") "Bundled Windows inference dependencies"
+    foreach ($runtimeFile in $MetavisionRuntimeFiles) {
+        Assert-FileExists `
+            (Join-Path $MetavisionDestinationRoot $runtimeFile) `
+            "Staged Metavision runtime file"
+    }
+
+    $unexpectedSourceCopies = @(
+        (Join-Path $UiBundleDir "_internal\backend"),
+        (Join-Path $UiBundleDir "_internal\linux_backend.py"),
+        (Join-Path $UiBundleDir "_internal\windows_backend.py")
+    )
+    foreach ($unexpectedPath in $unexpectedSourceCopies) {
+        if (Test-Path -LiteralPath $unexpectedPath) {
+            throw "Source directory/file was copied into the frozen UI bundle: $unexpectedPath"
+        }
+    }
+    Assert-NoForbiddenReleaseFiles $UiBundleDir
+
+    $cuda12Runtime = Get-ChildItem `
+        -LiteralPath (Join-Path $BackendRuntimeDir "_internal") `
+        -Filter "cudart64_12.dll" `
+        -File `
+        -Recurse |
+        Select-Object -First 1
+    if (-not $cuda12Runtime) {
+        throw "The backend bundle is missing cudart64_12.dll required by eventmamba_selective_scan.dll"
+    }
+
+    Invoke-PackagedBackendSmoke `
+        -BackendExecutable (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe") `
+        -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center.onnx") `
+        -EllipseModel (Join-Path $artifactDestinationDir "pointnet2_knn_direct.onnx") `
+        -EllipseMatrix (Join-Path $artifactDestinationDir "pointnet_models.json") `
+        -CustomOpLibrary $nativeDllDestination `
+        -SmokeName "eventmamba"
+    foreach ($model in $PointNetCatalog.models) {
+        Invoke-PackagedBackendSmoke `
+            -BackendExecutable (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe") `
+            -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center.onnx") `
+            -EllipseModel (Join-Path $artifactDestinationDir (Split-Path -Leaf $model.path)) `
+            -EllipseMatrix "embedded" `
+            -CustomOpLibrary $nativeDllDestination `
+            -SmokeName $model.id
+    }
+
+    Write-Host "==> Portable bundle ready: $UiBundleDir"
+
+    if ($PortableArchive) {
+        Write-Host "==> Creating portable archive: $PortableArchivePath"
+        if (-not (Test-Path -LiteralPath $InstallerOutputDir -PathType Container)) {
+            New-Item -ItemType Directory -Path $InstallerOutputDir | Out-Null
+        }
+        Compress-Archive `
+            -LiteralPath $UiBundleDir `
+            -DestinationPath $PortableArchivePath `
+            -CompressionLevel Optimal `
+            -Force
+        Assert-FileExists $PortableArchivePath "Portable archive"
+        $archiveHash = (Get-FileHash `
+            -LiteralPath $PortableArchivePath `
+            -Algorithm SHA256).Hash
+        Write-Host "==> Portable archive ready: $PortableArchivePath"
+        Write-Host "==> Portable archive SHA256: $archiveHash"
+    }
+
+    if ($SkipInstaller) {
+        Write-Host "==> Skipping installer build because -SkipInstaller was provided"
+        return
+    }
+
+    $iscc = Find-InnoCompiler
+    if (-not $iscc) {
+        throw "Inno Setup compiler was not found. Install Inno Setup 6, or set the ISCC environment variable to ISCC.exe."
+    }
+
+    Write-Host "==> Building setup installer"
+    & $iscc $InstallerScript
+    if ($LASTEXITCODE -ne 0) {
+        throw "Inno Setup build failed"
+    }
+
+    $setupPath = Join-Path $InstallerOutputDir "UI_Event_Setup.exe"
+    Assert-FileExists $setupPath "Setup installer"
+
+    Write-Host "==> Installer ready: $setupPath"
+} finally {
+    try {
+        if ($buildTranscriptStarted) {
+            Stop-Transcript | Out-Null
+        }
+    } finally {
+        $env:PYINSTALLER_CONFIG_DIR = $previousPyInstallerCache
     }
 }
-Assert-NoForbiddenReleaseFiles $UiBundleDir
-
-$cuda12Runtime = Get-ChildItem `
-    -LiteralPath (Join-Path $BackendRuntimeDir "_internal") `
-    -Filter "cudart64_12.dll" `
-    -File `
-    -Recurse |
-    Select-Object -First 1
-if (-not $cuda12Runtime) {
-    throw "The backend bundle is missing cudart64_12.dll required by eventmamba_selective_scan.dll"
-}
-
-Invoke-PackagedBackendSmoke `
-    -BackendExecutable (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe") `
-    -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center_native_fps.onnx") `
-    -EllipseModel (Join-Path $artifactDestinationDir "eventmamba_ellipse_native_fps.onnx") `
-    -EllipseMatrix (Join-Path $artifactDestinationDir "eventmamba_ellipse_matrix_A.npy") `
-    -CustomOpLibrary $nativeDllDestination `
-    -SmokeName "eventmamba"
-Invoke-PackagedBackendSmoke `
-    -BackendExecutable (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe") `
-    -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center_native_fps.onnx") `
-    -EllipseModel (Join-Path $artifactDestinationDir "eventmamba_ellipse_randla_native.onnx") `
-    -EllipseMatrix (Join-Path $artifactDestinationDir "eventmamba_ellipse_randla_matrix_A.npy") `
-    -CustomOpLibrary $nativeDllDestination `
-    -SmokeName "randla"
-
-Write-Host "==> Portable bundle ready: $UiBundleDir"
-
-if ($PortableArchive) {
-    Write-Host "==> Creating portable archive: $PortableArchivePath"
-    if (-not (Test-Path -LiteralPath $InstallerOutputDir -PathType Container)) {
-        New-Item -ItemType Directory -Path $InstallerOutputDir | Out-Null
-    }
-    Compress-Archive `
-        -LiteralPath $UiBundleDir `
-        -DestinationPath $PortableArchivePath `
-        -CompressionLevel Optimal `
-        -Force
-    Assert-FileExists $PortableArchivePath "Portable archive"
-    $archiveHash = (Get-FileHash `
-        -LiteralPath $PortableArchivePath `
-        -Algorithm SHA256).Hash
-    Write-Host "==> Portable archive ready: $PortableArchivePath"
-    Write-Host "==> Portable archive SHA256: $archiveHash"
-}
-
-if ($SkipInstaller) {
-    Write-Host "==> Skipping installer build because -SkipInstaller was provided"
-    exit 0
-}
-
-$iscc = Find-InnoCompiler
-if (-not $iscc) {
-    throw "Inno Setup compiler was not found. Install Inno Setup 6, or set the ISCC environment variable to ISCC.exe."
-}
-
-Write-Host "==> Building setup installer"
-& $iscc $InstallerScript
-if ($LASTEXITCODE -ne 0) {
-    throw "Inno Setup build failed"
-}
-
-$setupPath = Join-Path $InstallerOutputDir "UI_Event_Setup.exe"
-Assert-FileExists $setupPath "Setup installer"
-
-Write-Host "==> Installer ready: $setupPath"

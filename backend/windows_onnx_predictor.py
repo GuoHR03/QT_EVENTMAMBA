@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from backend.ellipse_decoder import decode_ellipse_vsa
+from backend.pointnet_predictors import PointNetOnnxEllipsePredictor
 from backend.inference_request import process_inference_request
 from backend.model_assets import MODE_CENTER, MODE_ELLIPSE
 from backend.model_contract import (
@@ -19,7 +19,6 @@ from backend.windows_onnx_runtime import prepare_windows_cuda_runtime
 
 FPS_CONTRACT_NATIVE = "native"
 FPS_CONTRACT_LEGACY = "legacy"
-FPS_CONTRACT_RANDLA = "randla-random-sample"
 
 _NATIVE_INPUT_SPEC = {
     "events": (MODEL_INPUT_SHAPE, "tensor(float)"),
@@ -31,12 +30,7 @@ _LEGACY_INPUT_SPEC = {
     "fps1": ((1, FPS_STAGE_COUNTS[1]), "tensor(int64)"),
     "fps2": ((1, FPS_STAGE_COUNTS[2]), "tensor(int64)"),
 }
-_RANDLA_INPUT_SPEC = {
-    "events": (MODEL_INPUT_SHAPE, "tensor(float)"),
-    "sample0": ((1, FPS_STAGE_COUNTS[0]), "tensor(int64)"),
-    "sample1": ((1, FPS_STAGE_COUNTS[1]), "tensor(int64)"),
-    "sample2": ((1, FPS_STAGE_COUNTS[2]), "tensor(int64)"),
-}
+
 
 
 def _model_input_contract(model_inputs, mode_name):
@@ -51,15 +45,11 @@ def _model_input_contract(model_inputs, mode_name):
     elif actual_names == set(_LEGACY_INPUT_SPEC):
         contract = FPS_CONTRACT_LEGACY
         expected_spec = _LEGACY_INPUT_SPEC
-    elif actual_names == set(_RANDLA_INPUT_SPEC):
-        contract = FPS_CONTRACT_RANDLA
-        expected_spec = _RANDLA_INPUT_SPEC
     else:
         raise RuntimeError(
             f"Unexpected {mode_name} model inputs: {sorted(actual_names)}; "
             f"expected {sorted(_NATIVE_INPUT_SPEC)} or "
-            f"{sorted(_LEGACY_INPUT_SPEC)} or "
-            f"{sorted(_RANDLA_INPUT_SPEC)}"
+            f"{sorted(_LEGACY_INPUT_SPEC)}"
         )
 
     for name, (expected_shape, expected_type) in expected_spec.items():
@@ -115,18 +105,12 @@ def build_fps_starts(rng):
     return starts
 
 
-def build_random_sample_inputs(rng):
-    """Build the three sorted, without-replacement RandLA sample sets."""
-    inputs = []
-    populations = (EVENT_SHAPE[0],) + FPS_STAGE_COUNTS[:-1]
-    for population, count in zip(populations, FPS_STAGE_COUNTS):
-        indices = rng.choice(population, count, replace=False)
-        inputs.append(np.ascontiguousarray(np.sort(indices)[None], dtype=np.int64))
-    return tuple(inputs)
-
-
 class WindowsOnnxPredictor:
     mode_name = "model"
+
+    @property
+    def execution_info(self):
+        return {"provider": self.session.get_providers()[0], "fallback_reason": ""}
 
     def __init__(self, model_path, custom_op_library, seed=7):
         import onnxruntime as ort
@@ -162,15 +146,22 @@ class WindowsOnnxPredictor:
             self.session.get_inputs(),
             self.mode_name,
         )
+        outputs = self.session.get_outputs()
+        shape = tuple(outputs[0].shape) if len(outputs) == 1 else ()
+        if (len(shape) != 2 or shape[1] != 2
+                or not (shape[0] == 1 or isinstance(shape[0], str) or shape[0] is None)
+                or outputs[0].type != "tensor(float)"):
+            raise RuntimeError("Center model must have one float output with shape (1, 2)")
         self.rng = np.random.default_rng(seed)
-        warmup_message = ""
-        if self.fps_contract in (FPS_CONTRACT_NATIVE, FPS_CONTRACT_RANDLA):
-            warmup_events = np.random.default_rng(seed).standard_normal(EVENT_SHAPE)
-            self.run_model(
-                np.asarray(warmup_events, dtype=np.float32),
-                rng=np.random.default_rng(seed),
-            )
-            warmup_message = "\nWarmup: complete"
+        # Exporters can leave the output batch dimension symbolic even though
+        # the input is fixed to one sample. Validate actual output in warmup
+        # and on every request rather than rejecting a valid exported model.
+        warmup_events = np.random.default_rng(seed).standard_normal(EVENT_SHAPE)
+        self.run_model(
+            np.asarray(warmup_events, dtype=np.float32),
+            rng=np.random.default_rng(seed),
+        )
+        warmup_message = "\nWarmup: complete"
         self.load_message = (
             f"Windows ONNX CUDA {self.mode_name} model loaded\n"
             f"Model: {self.model_path}\n"
@@ -200,18 +191,12 @@ class WindowsOnnxPredictor:
                     "fps2": fps2,
                 }
             )
-        elif self.fps_contract == FPS_CONTRACT_RANDLA:
-            sample0, sample1, sample2 = build_random_sample_inputs(active_rng)
-            inputs.update(
-                {
-                    "sample0": sample0,
-                    "sample1": sample1,
-                    "sample2": sample2,
-                }
-            )
         else:
             raise RuntimeError(f"Unsupported FPS input contract: {self.fps_contract}")
-        return self.session.run(None, inputs)[0]
+        output = np.asarray(self.session.run(None, inputs)[0], dtype=np.float32)
+        if output.shape != (1, 2) or not np.isfinite(output).all():
+            raise RuntimeError("Center model returned invalid output; expected finite shape (1, 2)")
+        return output
 
 
 class WindowsOnnxCenterPredictor(WindowsOnnxPredictor):
@@ -222,23 +207,8 @@ class WindowsOnnxCenterPredictor(WindowsOnnxPredictor):
         return np.asarray(output).reshape(-1).tolist()
 
 
-class WindowsOnnxEllipsePredictor(WindowsOnnxPredictor):
-    mode_name = MODE_ELLIPSE
-
-    def __init__(self, model_path, matrix_path, custom_op_library, seed=7):
-        self.matrix_path = str(Path(matrix_path).resolve())
-        if not Path(self.matrix_path).is_file():
-            raise FileNotFoundError(
-                f"Ellipse matrix_A file not found: {self.matrix_path}"
-            )
-        self.matrix_a = np.load(self.matrix_path)
-        super().__init__(model_path, custom_op_library, seed=seed)
-        self.load_message += f"\nMatrix: {self.matrix_path}"
-
-    def predict(self, event_data):
-        output = self.run_model(event_data)
-        decoded = decode_ellipse_vsa(output, self.matrix_a)
-        return decoded.reshape(-1).tolist()
+class WindowsOnnxEllipsePredictor(PointNetOnnxEllipsePredictor):
+    """Ellipse deployments now use the Pointnet-eye training contract."""
 
 
 class WindowsOnnxPredictorRuntime:
@@ -252,17 +222,11 @@ class WindowsOnnxPredictorRuntime:
     ):
         self.width = DEFAULT_SENSOR_WIDTH
         self.height = DEFAULT_SENSOR_HEIGHT
-        self.predictors = {
-            MODE_CENTER: WindowsOnnxCenterPredictor(
-                center_model,
-                custom_op_library,
-            ),
-            MODE_ELLIPSE: WindowsOnnxEllipsePredictor(
-                ellipse_model,
-                ellipse_matrix,
-                custom_op_library,
-            ),
+        self._factories = {
+            MODE_CENTER: lambda: WindowsOnnxCenterPredictor(center_model, custom_op_library),
+            MODE_ELLIPSE: lambda: WindowsOnnxEllipsePredictor(ellipse_model),
         }
+        self.predictors = {}
         self.current_mode = None
         self.predictor = None
         self.set_mode(initial_mode)
@@ -272,12 +236,15 @@ class WindowsOnnxPredictorRuntime:
 
     def set_mode(self, mode):
         normalized = str(mode or "").strip().lower()
-        if normalized not in self.predictors:
+        if normalized not in self._factories:
             raise ValueError(f"Unsupported Windows ONNX mode: {normalized}")
         if normalized == self.current_mode:
             return False
+        if normalized not in self.predictors:
+            self.predictors[normalized] = self._factories[normalized]()
         self.current_mode = normalized
         self.predictor = self.predictors[normalized]
+        self.load_message = self.predictor.load_message
         return True
 
     def process_data(self, data):

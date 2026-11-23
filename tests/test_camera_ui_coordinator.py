@@ -1,6 +1,9 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.camera_ui_coordinator import CameraUiCoordinator, CameraUiPorts
+from app.view_state import MainViewState
 
 
 class FakeValueWidget:
@@ -26,6 +29,12 @@ class FakeValueWidget:
     def setText(self, text):
         self.text = text
 
+    def setToolTip(self, text):
+        self.tooltip = text
+
+    def setProperty(self, name, value):
+        setattr(self, name, value)
+
     def blockSignals(self, blocked):
         self.blocked.append(bool(blocked))
 
@@ -37,14 +46,28 @@ class FakeController:
     def __init__(self):
         self.running = False
         self.source_mode = "live"
+        self.camera_state = "stopped"
+        self.camera_last_error = None
         self.capture_settings = []
         self.start_count = 0
         self.stop_count = 0
         self.recording_result = None
+        self.recording = False
+        self.display_updates = 0
+        self.speed_updates = 0
         self.seek_calls = []
 
     def is_camera_running(self):
         return self.running
+
+    def is_recording(self):
+        return self.recording
+
+    def update_display_settings(self):
+        self.display_updates += 1
+
+    def update_replay_factor(self):
+        self.speed_updates += 1
 
     def sync_capture_settings(self, *settings):
         self.capture_settings.append(settings)
@@ -107,6 +130,7 @@ class FakeWindow:
         self.fps_spin_box = FakeValueWidget(60)
         self.replay_speed_combo_box = FakeValueWidget("2x")
         self.camera_image_label = FakeValueWidget()
+        self.input_file_label = FakeValueWidget()
         self.playback_progress_slider = FakeValueWidget()
         self.playback_time_label = FakeValueWidget()
         self.playback_progress = FakeProgress()
@@ -132,6 +156,21 @@ def _coordinator(window):
             process_events=lambda: None,
         )
     )
+
+
+def test_playback_failure_preserves_error_and_displays_retry_state():
+    window = FakeWindow()
+    window.controller.camera_state = "failed"
+    window.controller.camera_last_error = "corrupt file"
+    stops = []
+    window.controller.stop_camera = lambda **kwargs: stops.append(kwargs)
+    window.view_state.set_camera_error = lambda: window.calls.append("camera_error")
+    coordinator = _coordinator(window)
+    coordinator.handle_playback_finished()
+    assert stops == [{"preserve_error": True}]
+    assert window.calls[-1] == "camera_error"
+    assert "corrupt file" in window.camera_image_label.text
+    assert window.playback_progress_slider.enabled is False
 
 
 def test_camera_coordinator_starts_and_stops_through_one_entry_point():
@@ -163,3 +202,48 @@ def test_camera_coordinator_applies_seek_view_and_forwards_fraction():
     assert window.playback_time_label.text == "00:01 / 00:04"
     assert window.controller.seek_calls == [0.25]
     assert window.controller.capture_settings == [("Dark", 60, 2.0)]
+
+
+@pytest.mark.parametrize("action", ["refresh_camera_view_state", "update_display_settings",
+                                   "update_replay_speed", "select_live_camera"])
+def test_refresh_preserves_actual_recording_state(action):
+    window = FakeWindow()
+    window.start_camera_button = FakeValueWidget()
+    window.record_button = FakeValueWidget()
+    window.view_state = MainViewState(window)
+    window.controller.running = True
+    window.controller.recording = True
+    statuses = []
+    window.set_runtime_status = lambda *args: statuses.append(args)
+    coordinator = _coordinator(window)
+    window.view_state.set_recording_running()
+
+    getattr(coordinator, action)()
+
+    assert window.controller.recording is True
+    assert window.record_button.text == "停止录制"
+    assert window.record_button.enabled is True
+    assert statuses[-1] == ("camera", "录制中", "danger")
+
+
+@pytest.mark.parametrize("source_mode,running,recording,enabled", [
+    ("live", True, False, True),
+    ("file", True, False, False),
+    ("file", True, True, False),
+    ("live", False, True, False),
+])
+def test_refresh_resets_recording_controls_when_recording_is_unavailable(
+    source_mode, running, recording, enabled,
+):
+    window = FakeWindow()
+    window.start_camera_button = FakeValueWidget()
+    window.record_button = FakeValueWidget()
+    window.view_state = MainViewState(window)
+    window.controller.source_mode = source_mode
+    window.controller.running = running
+    window.controller.recording = recording
+
+    _coordinator(window).refresh_camera_view_state()
+
+    assert window.record_button.text == "录制 RAW"
+    assert window.record_button.enabled is enabled

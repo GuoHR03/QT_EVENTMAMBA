@@ -97,3 +97,22 @@ def test_process_inference_request_returns_prediction_for_events():
     assert response["mode"] == "center"
     assert response["inference_ms"] >= 0.0
     assert predictor.predictor.last_event_data.tolist() == [[1.0, 2.0, 3.0]]
+
+
+def test_prediction_includes_optional_stage_timings():
+    predictor = FakePredictor()
+    predictor.predictor.last_stage_ms = {"sampling": 2.0, "model": 3.0, "decode": 1.0}
+    response = process_inference_request(predictor, {"data": [[1, 2, 3]]})
+    assert response["stage_ms"] == predictor.predictor.last_stage_ms
+    assert response["stage_ms"] is not predictor.predictor.last_stage_ms
+
+
+def test_config_and_prediction_report_current_execution_provider():
+    predictor = FakePredictor()
+    predictor.predictor.execution_info = {"provider": "CUDAExecutionProvider", "fallback_reason": ""}
+    status = process_inference_request(predictor, {"msg_type": "CONFIG"})
+    assert status["execution"] == predictor.predictor.execution_info
+    predictor.predictor.execution_info = {"provider": "CPUExecutionProvider", "fallback_reason": "device lost"}
+    prediction = process_inference_request(predictor, {"data": [[1, 2, 3]]})
+    assert prediction["execution"] == predictor.predictor.execution_info
+    assert status["execution"]["provider"] == "CUDAExecutionProvider"

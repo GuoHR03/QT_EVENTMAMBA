@@ -117,6 +117,7 @@ def test_h5_source_delegates_run_with_common_context(monkeypatch):
     assert calls["dtype_names"] == source.dtype_names
     assert calls["start_time_us"] == 26000
     assert calls["handle_frame_events"] is pipeline.process_events
+    assert calls["event_pipeline"] is pipeline
 
 
 def test_metavision_source_delegates_run_with_common_context(monkeypatch):

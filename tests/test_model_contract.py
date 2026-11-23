@@ -17,7 +17,7 @@ def test_model_contract_centralizes_shapes_and_output_schemas():
     assert SUPPORTED_MODEL_MODES == (MODE_CENTER, MODE_ELLIPSE)
     assert get_model_spec(MODE_CENTER).output_size == 2
     assert get_model_spec(MODE_ELLIPSE).output_size == 5
-    assert get_model_spec(MODE_ELLIPSE).requires_matrix is True
+    assert get_model_spec(MODE_ELLIPSE).requires_matrix is False
 
 
 def test_model_mode_lookup_normalizes_user_input():

@@ -71,7 +71,7 @@ UI 基础依赖包括 PyQt6、pyzmq、NumPy 和 h5py；AEDAT4 兼容输入还需
 Windows Wheel 由 `tools/install_onnx_cuda_runtime.ps1` 安装。发布构建开始前会
 校验解释器、关键包、Metavision SDK 版本和 CPython ABI，禁止混用运行环境。
 
-完整构建环境、资产准备和安装包验收流程见 [PACKAGING.md](PACKAGING.md)。
+完整构建环境、资产准备和安装包验收流程见 [PACKAGING.md](docs/PACKAGING.md)。
 
 ### 本地开发与测试环境
 
@@ -127,6 +127,8 @@ GitHub Actions 会在每次 push 和 pull request 时运行两组无硬件检查
 
 显示 FPS 决定事件帧的切分和生成节奏；播放倍速只改变离线文件的时间推进速度。推理使用独立的 20 ms 事件窗口，不直接复用显示帧窗口。
 
+采集线程到 UI 的显示缓冲只保留最新待绘制帧及其原始时间戳，最多排队一个绘制通知。UI 忙碌时，新帧覆盖尚未绘制的旧帧，避免显示积压；正在绘制的帧不受影响。停止、Seek 和切换输入源会清空缓冲并拒绝旧源帧。此合并只作用于显示，不改变事件采集、推理窗口或 RAW 录制。
+
 ### ROI 与去噪
 
 ROI 使用 `X、Y、宽度、高度` 四个整数：
@@ -137,7 +139,7 @@ ROI 使用 `X、Y、宽度、高度` 四个整数：
 - ROI 与当前图像无交集时，界面会拒绝应用。
 - 实时相机会优先尝试硬件 ROI；离线文件使用软件 ROI，可在播放中热更新。
 
-去噪发生在显示和推理之前，阈值单位为微秒（μs）。算法选择、阈值方向和推荐范围见 [METAVISION_DENOISE.md](METAVISION_DENOISE.md)。
+去噪发生在显示和推理之前，阈值单位为微秒（μs）。算法选择、阈值方向和推荐范围见 [METAVISION_DENOISE.md](docs/METAVISION_DENOISE.md)。
 
 ### 推理模式与输出
 
@@ -165,35 +167,32 @@ recording_YYYYMMDD_HHMMSS.raw
 
 ## Windows 推理资产
 
-Windows 原生推理需要以下四项配套资产：
+中心点模型继续使用 `artifacts/eventmamba_center.onnx` 和
+`native/selective_scan_ort/bin/eventmamba_selective_scan.dll`。
+椭圆预测已部署六个 Pointnet-eye 代表模型：
 
-```text
-artifacts/eventmamba_center_native_fps.onnx
-artifacts/eventmamba_ellipse_native_fps.onnx
-artifacts/eventmamba_ellipse_matrix_A.npy
-artifacts/eventmamba_ellipse_randla_native.onnx
-artifacts/eventmamba_ellipse_randla_matrix_A.npy
-native/selective_scan_ort/bin/eventmamba_selective_scan.dll
-artifacts/manifest.json
-```
+| 模型 | `artifacts/` 下的 ONNX 文件 |
+| --- | --- |
+| PointNet 直接回归 | `pointnet_direct.onnx` |
+| PointNet VSA Basic | `pointnet_vsa.onnx` |
+| PointNet++ 球邻域 VSA Basic | `pointnet2_ball_vsa.onnx` |
+| PointNet++ KNN 直接回归 | `pointnet2_knn_direct.onnx` |
+| PointNet++ KNN VSA Complete | `pointnet2_knn_complete.onnx` |
+| PointNet++ Anchor + Fused VSA | `pointnet2_fused_vsa.onnx` |
 
-这些是仓库跟踪的正式运行资产。`artifacts/sources/*_selective_scan_cuda.onnx`
-是重新生成 native-FPS 模型时使用的源资产；本地实验 ONNX、NPZ 和日志统一
-放在被 Git 与安装包忽略的 `artifacts/experimental/` 中。
+界面、模型脚本 `.py`、权重 `.pth` 和 ONNX 使用同一名称，完整路径及训练来源见 [模型对应表](artifacts/models.md)。
 
-`artifacts/manifest.json` 按运行资产和生成源资产分组记录文件大小与 SHA-256。
-本地检查、CI 和安装包构建都会验证清单，防止模型、矩阵或自定义算子被单独替换。
+在“模型管理”的已部署模型列表选择模型，界面会同步预测模式，再点击“启动推理”。更换模型时先停止推理。
 
-默认模型把三级最远点采样（Farthest Point Sampling，FPS）放入 `com.eventmamba::HierarchicalFarthestPointSampling` 原生算子。模型、椭圆矩阵和 DLL 必须配套更新。
+新 ONNX 内置训练矩阵、Basic/Complete 编码方式、Bessel 尺度、输入格式和权重 SHA-256。
+直接回归模型无需解码。新椭圆模型使用标准 ONNX 算子，支持 CUDA 或 CPU。
+PointNet++ 的三级 FPS 在 CPU 生成，保留训练脚本的采样顺序。
 
-WSL 源码兼容模式使用 PyTorch 权重；`ellipse` 权重同目录还需要 `matrix_A.pt`：
+模型代码在 `backend/models/pointnet/`；IOU-best 权重、`args.json`、VSA 矩阵和训练脚本快照在 `checkpoint/<model>/`。
+WSL 椭圆后端根据 `args.json` 创建模型并严格加载参数。旧 EventMamba v3 和 RandLA 椭圆版本已移除。
 
-```text
-checkpoint/
-└── your_model/
-    ├── P3best_checkpoint.pth
-    └── matrix_A.pt
-```
+`artifacts/manifest.json` 记录资产大小和 SHA-256。发布版携带六个椭圆模型及 `pointnet_models.json` 目录。
+详细部署与验证说明见 [PointNet 部署说明](docs/pointnet_deployment.md)。
 
 ## 环境变量
 
@@ -203,9 +202,8 @@ Windows 是默认推理运行时，通常不需要设置第一项：
 EVENTMAMBA_INFERENCE_RUNTIME=windows
 EVENTMAMBA_WINDOWS_PYTHON=.venv-onnx-win/Scripts/python.exe
 EVENTMAMBA_WINDOWS_BACKEND_EXECUTABLE=backend_runtime/UI_Event_Backend.exe
-EVENTMAMBA_CENTER_ONNX_MODEL=artifacts/eventmamba_center_native_fps.onnx
-EVENTMAMBA_ELLIPSE_ONNX_MODEL=artifacts/eventmamba_ellipse_native_fps.onnx
-EVENTMAMBA_ELLIPSE_MATRIX=artifacts/eventmamba_ellipse_matrix_A.npy
+EVENTMAMBA_CENTER_ONNX_MODEL=artifacts/eventmamba_center.onnx
+EVENTMAMBA_ELLIPSE_ONNX_MODEL=artifacts/pointnet2_fused_vsa.onnx
 EVENTMAMBA_SELECTIVE_SCAN_DLL=native/selective_scan_ort/bin/eventmamba_selective_scan.dll
 EVENTMAMBA_BACKEND_READY_TIMEOUT_S=180
 METAVISION_SDK_PATH=E:\Metavision\Prophesee
@@ -226,12 +224,6 @@ $env:EVENTMAMBA_INFERENCE_RUNTIME = "wsl"
 $env:EVENTMAMBA_WSL_DISTRO = "EventMamba_mini"
 & .\.qtcreator\Pythonvenv\Scripts\python.exe main.py
 ```
-
-WSL 椭圆预测器会根据 checkpoint 的参数签名自动识别标准 EventMamba v3 或
-RandLA random-sample 架构；两者都要求权重同目录存在配套的 `matrix_A.pt`。
-RandLA 模型也已支持 Windows ONNX/CUDA：在“椭圆”模式下选择
-`artifacts/eventmamba_ellipse_randla_native.onnx`，后端会自动选择同目录的
-`eventmamba_ellipse_randla_matrix_A.npy`，并生成三层无重复随机采样索引。
 
 UI 与推理后端使用 `eventmamba/v1` 协议：控制消息为受限 JSON，事件数据为固定 `(1024, 3)` little-endian `float32` 二进制帧。更新协议后必须同时替换 UI 与后端，不能混用新旧可执行文件。
 
@@ -258,7 +250,7 @@ UI 与推理后端使用 `eventmamba/v1` 协议：控制消息为受限 JSON，�
 安装包输出为 `installer/UI_Event_Setup.exe`；便携 ZIP 输出为
 `installer/UI_Event-<version>-windows-x64-portable.zip`，并在构建结束时打印
 SHA-256。完整依赖、目录结构、资产验证和干净电脑验收项目见
-[PACKAGING.md](PACKAGING.md)。
+[PACKAGING.md](docs/PACKAGING.md)。
 
 ## 常见问题
 
@@ -292,16 +284,19 @@ SHA-256。完整依赖、目录结构、资产验证和干净电脑验收项目�
 - `scripts/`：安装、运行和打包脚本。
 - `tools/`：模型转换、等价验证、性能测试和诊断工具。
 - `tests/`：协议、输入源、播放、推理、UI 状态和打包逻辑测试。
+- `docs/`：专题说明、模型部署、项目流程图和历史开发记录。
 
 相机、回放和推理服务共用线程安全的生命周期状态机：`stopped → starting → running → stopping → stopped`，异常统一进入 `failed`，并拒绝跳过启动或停止阶段的非法转换。应用关闭由阶段协调器按“UI/Qt 资源 → 推理后端 → 窗口退出”的顺序执行；失败时保留已完成阶段，用户重试关闭不会重复释放已有资源。推理服务使用 nonce/PID 标识每次后端实例，WSL 停止流程只处理经过命令行 nonce 验证的 PID，不会扫描或广域终止其他任务。切源、Seek 和重启通过请求代际隔离旧画面与旧响应。
 
 ## 文档导航
 
 - [CHANGELOG.md](CHANGELOG.md)：正式版本与当前未发布改动。
-- [VERSION.md](VERSION.md)：早期内部开发快照历史，不代表正式版本号。
-- [PACKAGING.md](PACKAGING.md)：Windows 打包、安装和发布验收。
-- [METAVISION_DENOISE.md](METAVISION_DENOISE.md)：去噪算法、阈值和调参建议。
-- [ONNX_FEASIBILITY.md](ONNX_FEASIBILITY.md)：Windows 原生 ONNX/CUDA 可行性和性能验证。
+- [VERSION.md](docs/VERSION.md)：早期内部开发快照历史，不代表正式版本号。
+- [PACKAGING.md](docs/PACKAGING.md)：Windows 打包、安装和发布验收。
+- [METAVISION_DENOISE.md](docs/METAVISION_DENOISE.md)：去噪算法、阈值和调参建议。
+- [ONNX_FEASIBILITY.md](docs/ONNX_FEASIBILITY.md)：历史 EventMamba ONNX/CUDA 转换验证记录。
+- [PROJECT_FLOWCHART.md](docs/PROJECT_FLOWCHART.md)：界面、事件处理、推理和关闭流程。
+- [PointNet 部署说明](docs/pointnet_deployment.md)：当前椭圆模型、权重与部署验证。
 - [native/selective_scan_ort/README.md](native/selective_scan_ort/README.md)：自定义算子约束与组件开发。
 
 ## 当前验证与已知限制

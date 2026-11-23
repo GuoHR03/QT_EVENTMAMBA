@@ -1,9 +1,11 @@
 """Coordinate asynchronous inference operations outside the main window."""
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Callable, Optional
 
-from backend.inference_lifecycle import (
+from PyQt6.QtCore import QObject
+
+from backend.lifecycle import (
     STATE_ERROR,
     STATE_RUNNING,
     STATE_STARTING,
@@ -11,6 +13,7 @@ from backend.inference_lifecycle import (
 )
 
 from .display_names import MODE_DISPLAY_NAMES
+from .controller_ports import InferenceController
 from .inference_operation import InferenceOperationThread
 from .inference_operation_state import (
     INFERENCE_CLEANUP,
@@ -21,29 +24,34 @@ from .inference_operation_state import (
     InferenceOperationState,
     inference_operation_action,
 )
+from .prediction_state import PredictionState
+from .settings import AppSettings
+from .shutdown_coordinator import ApplicationShutdownCoordinator
+from .view_state import MainViewState
 
 
 @dataclass(frozen=True)
 class InferenceUiPorts:
-    parent: Any
-    controller: Any
-    view_state: Any
-    predictions: Any
-    settings: Any
+    parent: QObject
+    controller: InferenceController
+    view_state: MainViewState
+    predictions: PredictionState
+    settings: AppSettings
     append_log: Callable[[str, str], None]
     set_prediction_mode_controls_enabled: Callable[[bool], None]
     set_window_enabled: Callable[[bool], None]
     start_health_timer: Callable[[], None]
     begin_close_cleanup: Callable[[], None]
     complete_close: Callable[[], None]
-    choose_weights_file: Callable[[], Any]
-    shutdown: Any = None
+    choose_weights_file: Callable[[], Optional[str]]
+    shutdown: Optional[ApplicationShutdownCoordinator] = None
+    stop_network_async: Optional[Callable] = None
 
 
 class InferenceOperationCoordinator:
     """Own worker callbacks and recovery ordering for inference operations."""
 
-    def __init__(self, ports, state=None, worker_factory=None, defer=None):
+    def __init__(self, ports: InferenceUiPorts, state=None, worker_factory=None, defer=None):
         self.ports = ports
         self.controller = ports.controller
         self.view_state = ports.view_state
@@ -51,11 +59,12 @@ class InferenceOperationCoordinator:
         self.state = state or InferenceOperationState()
         self.worker_factory = worker_factory or InferenceOperationThread
         self.defer = defer or _defer_to_qt_event_loop
+        self._network_stop_pending = False
 
     @property
     def busy(self):
         # Busy lasts until queued result and finished signals are both handled.
-        return self.state.busy
+        return self.state.busy or self._network_stop_pending
 
     def stop_network_before_backend(self, action):
         try:
@@ -70,7 +79,36 @@ class InferenceOperationCoordinator:
             return False
         return True
 
+    def after_network_stop(self, action, continuation):
+        if self.ports.stop_network_async is None:
+            if self.stop_network_before_backend(action):
+                return continuation()
+            return False
+        self._network_stop_pending = True
+        self.ports.set_prediction_mode_controls_enabled(False)
+
+        def stopped(error):
+            self._network_stop_pending = False
+            if self.state.close_pending:
+                self.ports.begin_close_cleanup()
+                return
+            if error is not None:
+                self.view_state.set_model_error()
+                self.ports.append_log(str(error), "error")
+                self.ports.set_prediction_mode_controls_enabled(True)
+                self._observe_runtime_state()
+                return
+            continuation()
+
+        try:
+            self.ports.stop_network_async(stopped)
+        except Exception as exc:
+            stopped(exc)
+        return True
+
     def select_weight_file(self):
+        if self.busy or self.state.close_pending:
+            return
         if self.controller.is_inference_running():
             self.ports.append_log(
                 "请先停止推理服务，再选择其他模型",
@@ -92,8 +130,6 @@ class InferenceOperationCoordinator:
         if self.controller.weights_path is None:
             self.ports.append_log("请先选择模型文件", "warning")
             return
-        if not self.stop_network_before_backend("启动"):
-            return
 
         runtime_name = self.controller.inference_runtime_display_name
         self.view_state.set_model_starting()
@@ -104,7 +140,7 @@ class InferenceOperationCoordinator:
             "首次加载可能需要几秒钟...",
             "info",
         )
-        return self.start(INFERENCE_START, self.controller.load_model)
+        return self.after_network_stop("启动", lambda: self.start(INFERENCE_START, self.controller.load_model))
 
     def unload_model(self):
         if self.state.close_pending:
@@ -114,10 +150,8 @@ class InferenceOperationCoordinator:
             return
         runtime_name = self.controller.inference_runtime_display_name
         self.view_state.set_model_stopping()
-        if not self.stop_network_before_backend("停止"):
-            return
         self.ports.append_log(f"正在停止 {runtime_name} 推理服务...", "info")
-        return self.start(INFERENCE_STOP, self.controller.unload_model)
+        return self.after_network_stop("停止", lambda: self.start(INFERENCE_STOP, self.controller.unload_model))
 
     def restart_model(self):
         if self.state.close_pending:
@@ -130,10 +164,8 @@ class InferenceOperationCoordinator:
             return
         runtime_name = self.controller.inference_runtime_display_name
         self.view_state.set_model_starting()
-        if not self.stop_network_before_backend("重启"):
-            return
         self.ports.append_log(f"正在重启 {runtime_name} 推理服务...", "info")
-        return self.start(INFERENCE_RESTART, self.controller.restart_model)
+        return self.after_network_stop("重启", lambda: self.start(INFERENCE_RESTART, self.controller.restart_model))
 
     def start(self, operation_name, operation, allow_when_closing=False):
         if self.state.close_pending and not allow_when_closing:

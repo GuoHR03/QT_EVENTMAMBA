@@ -1,7 +1,12 @@
+import queue
+from types import SimpleNamespace
+
+import h5py
 import numpy as np
 import pytest
 
 from backend.event_processing import EVENT_CD_DTYPE
+from backend.event_pipeline import EventPipeline
 from backend.h5_replay import (
     h5_find_start_index_for_time,
     h5_events_to_event_cd,
@@ -104,7 +109,7 @@ def test_run_h5_replay_loop_emits_frames_and_sleeps():
         [(1, 1, 1, 100000), (2, 2, 1, 110000)],
         [(3, 3, 0, 130000)],
     ]
-    assert sleeps == [pytest.approx(0.04), pytest.approx(0.02)]
+    assert sleeps == [pytest.approx(0.02), pytest.approx(0.01)]
 
 
 def test_run_h5_replay_loop_applies_replay_factor():
@@ -135,7 +140,7 @@ def test_run_h5_replay_loop_applies_replay_factor():
         step=2,
     )
 
-    assert sleeps == [pytest.approx(0.02), pytest.approx(0.01)]
+    assert sleeps == [pytest.approx(0.01), pytest.approx(0.005)]
 
 
 def test_run_h5_replay_loop_updates_replay_factor_while_running():
@@ -168,7 +173,7 @@ def test_run_h5_replay_loop_updates_replay_factor_while_running():
         step=2,
     )
 
-    assert sleeps == [pytest.approx(0.04), pytest.approx(0.01)]
+    assert sleeps == [pytest.approx(0.02), pytest.approx(0.005)]
 
 
 def test_run_h5_replay_loop_updates_fps_while_running():
@@ -201,7 +206,7 @@ def test_run_h5_replay_loop_updates_fps_while_running():
         step=2,
     )
 
-    assert sleeps == [pytest.approx(0.04), pytest.approx(0.01)]
+    assert sleeps == [pytest.approx(0.02), pytest.approx(0.01)]
 
 
 def test_run_h5_replay_loop_honors_stop_callback():
@@ -254,8 +259,8 @@ def test_run_h5_replay_loop_stop_wait_interrupts_replay_delay():
         step=2,
     )
 
-    assert len(emitted) == 1
-    assert waits == [pytest.approx(0.04)]
+    assert emitted == []
+    assert waits == [pytest.approx(0.02)]
 
 
 def test_run_h5_replay_loop_starts_from_target_time_and_reports_progress():
@@ -284,3 +289,133 @@ def test_run_h5_replay_loop_starts_from_target_time_and_reports_progress():
 
     assert [frame.tolist() for frame in emitted] == [[(3, 3, 0, 130000)]]
     assert progress == [130000]
+
+
+class CountingDataset:
+    def __init__(self, dataset):
+        self.dataset = dataset
+        self.rows_read = 0
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, item):
+        rows = self.dataset[item]
+        self.rows_read += len(rows)
+        return rows
+
+
+def timed_events(epoch=0):
+    times = np.concatenate((np.arange(0, 60000, 10), np.arange(60000, 600001, 20000)))
+    events = np.zeros(len(times), dtype=EVENT_CD_DTYPE)
+    events["x"], events["y"], events["p"], events["t"] = 20, 20, 1, times + epoch
+    return events
+
+
+def playback_pipeline(frames, windows, **kwargs):
+    return EventPipeline(
+        roi_getter=lambda: None,
+        noise_filter=SimpleNamespace(apply=lambda events: events),
+        renderer=SimpleNamespace(process_events=lambda events: frames.append(events.copy())),
+        inference_queue=windows, inference_interval_us=20000, **kwargs,
+    )
+
+
+@pytest.mark.parametrize("fps", [1, 30, 240])
+@pytest.mark.parametrize("step", [257, 10000])
+@pytest.mark.parametrize("epoch", [0, 1650000000000000])
+def test_h5_real_file_paces_windows_and_reads_each_row_once(tmp_path, fps, step, epoch):
+    events = timed_events(epoch)
+    path = tmp_path / "timed.h5"
+    with h5py.File(path, "w") as handle:
+        handle.create_dataset("events", data=events, compression="gzip")
+    frames, deliveries, progress = [], [], []
+    windows = queue.Queue()
+    clock = [0.0]
+
+    def drain():
+        while not windows.empty():
+            deliveries.append((clock[0], windows.get_nowait()))
+
+    def sleep(seconds):
+        drain()
+        clock[0] += seconds
+
+    pipeline = playback_pipeline(frames, windows)
+    with h5py.File(path, "r") as handle:
+        counted = CountingDataset(handle["events"])
+        run_h5_replay_loop(counted, EVENT_CD_DTYPE.names, fps, lambda: True,
+            pipeline.process_events, lambda: clock[0], sleep, step=step,
+            event_pipeline=pipeline, progress_callback=lambda stamp: progress.append((clock[0], stamp)))
+        assert counted.rows_read == len(events)
+    drain()
+    assert np.array_equal(np.concatenate(frames), events)
+    dense = [(when, window) for when, window in deliveries if len(window) >= 1024]
+    assert [len(window) for when, window in dense] == [2000, 2000, 2000]
+    assert dense[0][0] == pytest.approx(.02)
+    assert all(when + 1e-9 >= (int(window["t"][-1]) - epoch) / 1e6 for when, window in deliveries)
+    assert all(when + 1e-9 >= (stamp - epoch) / 1e6 for when, stamp in progress)
+    assert progress[-1][1] == epoch + 600000
+    assert clock[0] == pytest.approx(.6)
+
+
+def test_h5_stop_during_first_wait_emits_no_future_data():
+    frames, progress = [], []
+    running = [True]
+    windows = queue.Queue()
+    pipeline = playback_pipeline(frames, windows)
+    run_h5_replay_loop(timed_events(), EVENT_CD_DTYPE.names, 1, lambda: running[0],
+        pipeline.process_events, lambda: 0.0, lambda _: pytest.fail("must use stop wait"),
+        event_pipeline=pipeline, wait_for_stop=lambda seconds: running.__setitem__(0, False),
+        progress_callback=progress.append)
+    assert frames == progress == []
+    assert windows.empty()
+
+
+@pytest.mark.parametrize("initial_fps", [1, 30])
+def test_h5_dynamic_speed_and_fps_keep_monotonic_paced_progress(initial_fps):
+    frames, progress = [], []
+    clock, speed, fps = [0.0], [1.0], [initial_fps]
+    windows = queue.Queue()
+    pipeline = playback_pipeline(frames, windows)
+
+    def sleep(seconds):
+        clock[0] += seconds
+        speed[0], fps[0] = 2.0, 240
+
+    events = timed_events()
+    run_h5_replay_loop(events, EVENT_CD_DTYPE.names, initial_fps, lambda: True,
+        pipeline.process_events, lambda: clock[0], sleep, event_pipeline=pipeline,
+        replay_factor_getter=lambda: speed[0], fps_getter=lambda: fps[0], progress_callback=progress.append)
+    assert progress == sorted(progress)
+    assert progress[-1] == 600000
+    assert clock[0] == pytest.approx(.31)
+    assert np.array_equal(np.concatenate(frames), events)
+
+
+@pytest.mark.parametrize("start", [60000, 601000])
+def test_h5_seek_does_not_replay_events_before_target(start):
+    frames, progress = [], []
+    clock = [0.0]
+    events = timed_events()
+    run_h5_replay_loop(events, EVENT_CD_DTYPE.names, 1, lambda: True, frames.append,
+        lambda: clock[0], lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        start_time_us=start, progress_callback=progress.append, step=17)
+    if start > 600000:
+        assert frames == progress == []
+    else:
+        assert np.array_equal(np.concatenate(frames), events[events["t"] >= start])
+        assert progress[-1] == 600000
+        assert clock[0] == pytest.approx(.54)
+
+
+def test_h5_short_tail_and_empty_file_have_no_extra_frame_delay():
+    clock = [0.0]
+    frames = []
+    events = np.array([(1, 1, 1, 0), (2, 2, 1, 10000)], dtype=EVENT_CD_DTYPE)
+    for data in (events, events[:0]):
+        run_h5_replay_loop(data, EVENT_CD_DTYPE.names, 1, lambda: True, frames.append,
+            lambda: clock[0], lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    assert clock[0] == pytest.approx(.01)
+    assert len(frames) == 1
+    assert np.array_equal(frames[0], events)

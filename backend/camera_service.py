@@ -13,6 +13,7 @@ from backend.lifecycle import (
 from backend.playback_config import PlaybackConfig, PlaybackConfigController, playback_restart_required
 from backend.replay_clock import clamp_fraction
 from backend.source_metadata_service import SourceMetadataService
+from backend.qt_thread_wait import wait_for_thread
 
 LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ class CameraService:
         metadata_service=None,
         source_ready_callback=None,
         state_callback=None,
+        display_dispatcher=None,
     ):
         self.frame_queue = frame_queue
         self.image_signal = image_signal
@@ -39,13 +41,19 @@ class CameraService:
         self.finished_signal = finished_signal
         self.progress_signal = progress_signal
         self._thread_factory = thread_factory or _create_camera_thread
+        self._display_dispatcher = (
+            display_dispatcher if display_dispatcher is not None
+            else _create_display_dispatcher()
+        )
         self.metadata_service = metadata_service or SourceMetadataService()
         self._source_ready_callback = source_ready_callback
         self._operation_lock = RLock()
         self._lifecycle = LifecycleStateMachine(callback=state_callback)
         self.thread = None
+        self._async_join = None
         self._thread_image_handler = None
         self._thread_status_handler = None
+        self._thread_error_handler = None
         self._thread_finished_handler = None
         self._thread_finished_token = None
         self._thread_progress_handler = None
@@ -148,6 +156,8 @@ class CameraService:
         seek_fraction=0.0,
         report_noise_filter_status=True,
     ):
+        if self._async_join is not None:
+            raise RuntimeError("Camera stop is still in progress")
         if self.thread is not None:
             self.stop(emit_finished=False)
         self._set_state(STATE_STARTING)
@@ -172,19 +182,25 @@ class CameraService:
             self.thread = self._thread_factory(**kwargs)
             generation = self._source_generation
             thread = self.thread
-            self._thread_image_handler = lambda image, timestamp: self._handle_image(
-                thread,
-                generation,
-                image,
-                timestamp,
+            display_token = self._display_dispatcher.begin_source(
+                lambda image, timestamp: self._handle_image(thread, generation, image, timestamp)
+            )
+            self._thread_image_handler = lambda image, timestamp: self._display_dispatcher.submit(
+                display_token, image, timestamp,
             )
             self._thread_status_handler = lambda message: self._handle_status(
                 thread,
                 generation,
                 message,
             )
-            self.thread.image_signal.connect(self._thread_image_handler)
+            self._display_dispatcher.connect_image_signal(
+                self.thread.image_signal, self._thread_image_handler,
+            )
             self.thread.status_signal.connect(self._thread_status_handler)
+            error_signal = getattr(self.thread, "error_signal", None)
+            if error_signal is not None:
+                self._thread_error_handler = lambda message: self._handle_error(thread, generation, message)
+                error_signal.connect(self._thread_error_handler)
             finished_token = {"emit": True}
             self._thread_finished_token = finished_token
             self._thread_finished_handler = lambda: self._handle_finished(
@@ -217,6 +233,7 @@ class CameraService:
             self._set_state(STATE_RUNNING)
             self._ensure_raw_duration_scan()
         except Exception as exc:
+            self._display_dispatcher.clear()
             self._set_state(STATE_FAILED, exc)
             raise
 
@@ -282,16 +299,58 @@ class CameraService:
             setter(enabled)
         return changed
 
-    def stop(self, emit_finished=True):
+    def stop(self, emit_finished=True, preserve_error=False):
         with self._operation_lock:
-            return self._stop_locked(emit_finished=emit_finished)
+            return self._stop_locked(emit_finished=emit_finished, preserve_error=preserve_error)
 
-    def _stop_locked(self, emit_finished=True):
+    def _stop_locked(self, emit_finished=True, preserve_error=False):
+        if self._async_join is not None:
+            raise RuntimeError("Camera stop is still in progress")
+        self._display_dispatcher.clear()
+        source_error = self.last_error if preserve_error and self.state == STATE_FAILED else None
         if not self.thread:
             self._clear_frame_queue()
-            self._set_state(STATE_STOPPED)
+            self._set_state(STATE_FAILED if source_error else STATE_STOPPED, source_error)
             return
 
+        self._request_thread_stop()
+        stop_timeout_ms = self._stop_timeout_ms()
+        if not wait_for_thread(self.thread, stop_timeout_ms):
+            raise self._stop_timeout_error()
+        self._complete_thread_stop(source_error, emit_finished)
+
+    def stop_async(self, completed, preserve_error=False):
+        """Request stop on the UI thread; completed(error) runs after joining."""
+        from PyQt6.QtCore import QTimer
+        from backend.qt_thread_join import AsyncThreadJoin
+
+        if self._async_join is not None:
+            raise RuntimeError("Camera stop is still in progress")
+        self._display_dispatcher.clear()
+        source_error = self.last_error if preserve_error and self.state == STATE_FAILED else None
+        if self.thread is None:
+            self._clear_frame_queue()
+            self._set_state(STATE_FAILED if source_error else STATE_STOPPED, source_error)
+            QTimer.singleShot(0, lambda: completed(None))
+            return
+        self._request_thread_stop()
+
+        def joined(success):
+            self._async_join = None
+            error = None
+            try:
+                if not success:
+                    raise self._stop_timeout_error()
+                self._complete_thread_stop(source_error, False)
+            except Exception as exc:
+                error = exc
+            completed(error)
+
+        self._async_join = AsyncThreadJoin(self.thread, self._stop_timeout_ms(), joined)
+
+    def _request_thread_stop(self):
+        self._source_generation += 1
+        self._source_ready = False
         self._set_state(STATE_STOPPING)
 
         if bool(getattr(self.thread, "is_recording", False)):
@@ -310,14 +369,21 @@ class CameraService:
                 self.thread.status_signal.disconnect(self._thread_status_handler)
             except (TypeError, RuntimeError, ValueError):
                 pass
-
-        if not emit_finished:
-            if self._thread_finished_token is not None:
-                self._thread_finished_token["emit"] = False
+        error_signal = getattr(self.thread, "error_signal", None)
+        if error_signal is not None and self._thread_error_handler is not None:
             try:
-                self.thread.finished_signal.disconnect(self._thread_finished_handler)
+                error_signal.disconnect(self._thread_error_handler)
             except (TypeError, RuntimeError, ValueError):
                 pass
+
+        # A responsive join processes queued signals. Suppress the old thread's
+        # callback until cleanup is complete, then notify exactly once below.
+        if self._thread_finished_token is not None:
+            self._thread_finished_token["emit"] = False
+        try:
+            self.thread.finished_signal.disconnect(self._thread_finished_handler)
+        except (TypeError, RuntimeError, ValueError):
+            pass
         if self._thread_progress_handler is not None:
             try:
                 self.thread.progress_signal.disconnect(self._thread_progress_handler)
@@ -334,33 +400,34 @@ class CameraService:
         request_interruption = getattr(self.thread, "requestInterruption", None)
         if callable(request_interruption):
             request_interruption()
-        stop_timeout_ms = max(
+    def _stop_timeout_ms(self):
+        return max(
             1,
             int(getattr(self.thread, "cooperative_stop_timeout_ms", 3000)),
         )
-        if not self.thread.wait(stop_timeout_ms):
-            LOGGER.error(
-                "Camera thread did not stop cooperatively within %.1f seconds; "
-                "the live handle is retained for a safe retry",
-                stop_timeout_ms / 1000.0,
-            )
-            error = RuntimeError(
-                "Camera thread did not stop cooperatively; source switch aborted"
-            )
-            self._set_state(STATE_FAILED, error)
-            raise error
+    def _stop_timeout_error(self):
+        error = RuntimeError(
+            "Camera thread did not stop cooperatively; source switch aborted"
+        )
+        LOGGER.error("%s; the live handle is retained for a safe retry", error)
+        self._set_state(STATE_FAILED, error)
+        return error
 
+    def _complete_thread_stop(self, source_error, emit_finished):
         self.thread.deleteLater()
         self.thread = None
         self._thread_image_handler = None
         self._thread_status_handler = None
+        self._thread_error_handler = None
         self._thread_finished_handler = None
         self._thread_finished_token = None
         self._thread_progress_handler = None
         self._thread_source_ready_handler = None
         self._source_ready = False
         self._clear_frame_queue()
-        self._set_state(STATE_STOPPED)
+        self._set_state(STATE_FAILED if source_error else STATE_STOPPED, source_error)
+        if emit_finished:
+            self.finished_signal.emit()
 
     def start_recording(self):
         if self.source_mode != SOURCE_MODE_LIVE or not self.is_running():
@@ -417,12 +484,19 @@ class CameraService:
             return
         self.status_signal.emit(message)
 
+    def _handle_error(self, thread, generation, message):
+        if thread is not self.thread or generation != self._source_generation:
+            return
+        self._set_state(STATE_FAILED, message)
+        self.status_signal.emit(f"[Camera] {message}")
+
     def _handle_finished(self, thread, generation, token):
         if not token.get("emit", False):
             return
         if generation != self._source_generation:
             return
-        self._set_state(STATE_STOPPED)
+        if self.state != STATE_FAILED:
+            self._set_state(STATE_STOPPED)
         self.finished_signal.emit()
 
     def _set_state(self, state, error=None):
@@ -466,6 +540,12 @@ class CameraService:
                 self.frame_queue.get_nowait()
             except (AttributeError, queue.Empty):
                 return
+
+
+def _create_display_dispatcher():
+    from backend.qt_frame_dispatcher import QtFrameDispatcher
+
+    return QtFrameDispatcher()
 
 
 def _create_camera_thread(**kwargs):

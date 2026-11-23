@@ -4,7 +4,7 @@ import pytest
 
 from backend.camera_source_runner import CameraRunContext
 from backend.event_source import SourceMetadata
-from backend.lifecycle import STATE_FAILED, STATE_STARTING, STATE_STOPPED
+from backend.lifecycle import STATE_FAILED, STATE_RUNNING, STATE_STARTING, STATE_STOPPED
 from backend.playback_session import PlaybackSession
 
 
@@ -151,3 +151,42 @@ def _context():
         noise_filter=NoiseFilter(),
         analysis_enabled=lambda: True,
     )
+
+
+def test_stop_between_worker_start_and_running_transition_does_not_fail(monkeypatch):
+    source = Source()
+    worker = Worker()
+    session = PlaybackSession(source, _context(), worker)
+    ready, resume = threading.Event(), threading.Event()
+    transition_if = session._lifecycle.transition_if
+
+    def pause_before_running(target, predicate, **kwargs):
+        if target == STATE_RUNNING:
+            ready.set()
+            assert resume.wait(2)
+        return transition_if(target, predicate, **kwargs)
+
+    monkeypatch.setattr(session._lifecycle, "transition_if", pause_before_running)
+    errors = []
+    def run():
+        try:
+            session.run()
+        except Exception as exc:
+            errors.append(exc)
+    runner = threading.Thread(target=run)
+    runner.start()
+    try:
+        assert ready.wait(2)
+        session.stop()
+    finally:
+        resume.set()
+        runner.join(2)
+    assert not runner.is_alive()
+    assert errors == []
+    assert source.run_count == 0
+    assert source.close_count == 1
+    assert worker.stop_count == worker.wait_count == 1
+    assert session.state == STATE_STOPPED
+    assert session.last_error is None
+    session.stop()
+    assert session.state == STATE_STOPPED

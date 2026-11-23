@@ -1,7 +1,6 @@
 """Pure playback progress and seek state, independent of Qt widgets."""
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 PLAYBACK_SLIDER_MAX = 10000

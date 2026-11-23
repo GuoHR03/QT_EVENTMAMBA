@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from backend.event_processing import EVENT_CD_DTYPE
 from backend.noise_filter import NoiseFilterPipeline
@@ -106,3 +107,49 @@ def test_noise_filter_settings_hot_update_rebuilds_and_disables(monkeypatch):
     assert pipeline.update_settings("none", 5000)
     assert not pipeline.enabled
     assert messages[-1] == "[NoiseFilter] Disabled"
+
+
+@pytest.mark.parametrize("stage", ["constructor", "output"])
+def test_initialization_failure_allows_same_parameter_retry(monkeypatch, stage):
+    pipeline = NoiseFilterPipeline("trail", 20000)
+    calls = []
+    def create(width, height):
+        calls.append(True)
+        algorithm = FakeAlgorithm()
+        if len(calls) == 1:
+            if stage == "constructor":
+                raise RuntimeError("temporary SDK failure")
+            def fail_output():
+                raise RuntimeError("temporary output failure")
+            algorithm.get_empty_output_buffer = fail_output
+        return algorithm
+    monkeypatch.setattr("backend.noise_filter._METAVISION_CV_IMPORT_ERROR", None)
+    monkeypatch.setattr(pipeline, "_create_algorithm", create)
+    pipeline.initialize(320, 240)
+    assert not pipeline.enabled
+    assert pipeline.needs_retry
+    assert pipeline.update_settings("trail", 20000)
+    assert len(calls) == 2
+    assert pipeline.enabled
+    assert pipeline.last_error is None
+    assert not pipeline.needs_retry
+    assert not pipeline.update_settings("trail", 20000)
+
+
+def test_hot_update_and_reset_failures_retain_working_filter(monkeypatch):
+    pipeline = NoiseFilterPipeline("activity", 10000)
+    algorithm = FakeAlgorithm()
+    monkeypatch.setattr("backend.noise_filter._METAVISION_CV_IMPORT_ERROR", None)
+    monkeypatch.setattr(pipeline, "_create_algorithm", lambda width, height: algorithm)
+    pipeline.initialize(320, 240)
+    previous = pipeline.snapshot_state()
+    def fail(width, height):
+        raise RuntimeError("construction failed")
+    monkeypatch.setattr(pipeline, "_create_algorithm", fail)
+    with pytest.raises(RuntimeError, match="construction failed"):
+        pipeline.update_settings("trail", 20000)
+    assert pipeline.snapshot_state() == previous
+    with pytest.raises(RuntimeError, match="construction failed"):
+        pipeline.reset()
+    assert pipeline.snapshot_state() == previous
+    assert pipeline.enabled

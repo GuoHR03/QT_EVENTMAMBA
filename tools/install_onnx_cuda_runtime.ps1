@@ -81,7 +81,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "[verify] Preloading CUDA and cuDNN DLLs"
-& $PythonPath -c "import onnxruntime as ort; from tools.onnx_cuda_runtime import preload_cuda_dlls; print('loaded_from=', preload_cuda_dlls()); print('providers=', ort.get_available_providers())"
+& $PythonPath -c "import onnxruntime as ort; from backend.windows_onnx_runtime import prepare_windows_cuda_runtime; print('loaded_from=', prepare_windows_cuda_runtime()); print('providers=', ort.get_available_providers())"
 if ($LASTEXITCODE -ne 0) {
     throw "CUDA DLL preload verification failed with exit code $LASTEXITCODE"
 }

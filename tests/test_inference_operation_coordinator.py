@@ -1,3 +1,4 @@
+from app.inference_operation_state import INFERENCE_RESTART, INFERENCE_STOP
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -174,6 +175,24 @@ def test_high_level_model_start_is_owned_by_inference_coordinator():
     assert any("正在启动 Test Runtime" in message for message, _level in window.logs)
 
 
+def test_restart_stops_network_before_worker_and_resumes_only_after_success():
+    coordinator, window, _deferred = _coordinator()
+
+    assert coordinator.restart_model()
+    assert window.controller.network_stops == 1
+    assert window.controller.network_starts == 0
+    assert window.controller.restart_calls == 0
+
+    worker = coordinator.state.worker
+    worker.operation()
+    assert window.controller.restart_calls == 1
+    assert window.controller.network_starts == 0
+    coordinator.handle_success(worker.operation_name)
+    assert window.controller.network_starts == 1
+    coordinator.finish()
+    assert not coordinator.busy
+
+
 def test_model_picker_uses_explicit_port_without_main_window_access():
     coordinator, window, _deferred = _coordinator()
     coordinator.ports = replace(
@@ -215,3 +234,43 @@ def test_close_failure_reopens_window_and_clears_close_state():
     assert not coordinator.state.close_pending
     assert window.enabled_states == [True]
     assert ("timer", "start") in window.logs
+
+
+def test_async_network_stop_defers_backend_and_keeps_busy():
+    from dataclasses import replace
+    coordinator, window, _ = _coordinator()
+    callbacks = []
+    coordinator.ports = replace(coordinator.ports, stop_network_async=callbacks.append)
+    assert coordinator.restart_model()
+    assert coordinator.busy
+    assert coordinator.state.worker is None
+    coordinator.restart_model()
+    assert len(callbacks) == 1
+    callbacks.pop()(None)
+    assert coordinator.state.operation_name == INFERENCE_RESTART
+
+
+def test_async_network_timeout_keeps_backend_untouched_and_can_retry():
+    from dataclasses import replace
+    coordinator, window, _ = _coordinator()
+    callbacks = []
+    coordinator.ports = replace(coordinator.ports, stop_network_async=callbacks.append)
+    coordinator.unload_model()
+    callbacks.pop()(RuntimeError('network timeout'))
+    assert not coordinator.busy
+    assert coordinator.state.worker is None
+    coordinator.unload_model()
+    callbacks.pop()(None)
+    assert coordinator.state.operation_name == INFERENCE_STOP
+
+
+def test_close_during_network_stop_skips_model_restart():
+    from dataclasses import replace
+    coordinator, window, _ = _coordinator()
+    callbacks = []
+    coordinator.ports = replace(coordinator.ports, stop_network_async=callbacks.append)
+    coordinator.restart_model()
+    coordinator.state.begin_close()
+    callbacks.pop()(None)
+    assert coordinator.state.worker is None
+    assert window.close_cleanup_calls == 1

@@ -43,7 +43,7 @@ MODEL_SPECS = MappingProxyType(
         MODE_ELLIPSE: ModelSpec(
             MODE_ELLIPSE,
             output_size=5,
-            requires_matrix=True,
+            requires_matrix=False,
         ),
     }
 )

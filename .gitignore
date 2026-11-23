@@ -34,11 +34,7 @@ artifacts/*.onnx
 artifacts/*.npz
 artifacts/*.npy
 artifacts/experimental/
-!artifacts/eventmamba_center_native_fps.onnx
-!artifacts/eventmamba_ellipse_native_fps.onnx
-!artifacts/eventmamba_ellipse_matrix_A.npy
-!artifacts/eventmamba_ellipse_randla_native.onnx
-!artifacts/eventmamba_ellipse_randla_matrix_A.npy
+!artifacts/eventmamba_center.onnx
 !artifacts/sources/
 !artifacts/sources/*.onnx
 .venv-onnx-win/
@@ -65,5 +61,6 @@ scripts/*.ps1
 !scripts/setup_dev.ps1
 !scripts/check.ps1
 
-# Historical notes
-OPTIMIZATION_NOTES.md
+
+!artifacts/pointnet*.onnx
+.model-backup/

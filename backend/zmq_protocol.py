@@ -191,10 +191,6 @@ def receive_request(socket):
     return message
 
 
-def send_response(socket, message):
-    socket.send_multipart(encode_response(message))
-
-
 def encode_response(message):
     validate_response_message(message)
     return encode_message(message)
@@ -270,7 +266,7 @@ def validate_response_message(message):
         return message
 
     if msg_type in ("STATUS", "ERROR"):
-        optional = ("width", "height", "mode") if msg_type == "STATUS" else ("code",)
+        optional = ("width", "height", "mode", "execution") if msg_type == "STATUS" else ("code",)
         _require_keys(message, ("msg_type", "message"), optional)
         _validate_text(message["message"], "message")
         if msg_type == "STATUS":
@@ -280,6 +276,8 @@ def validate_response_message(message):
                 _validate_dimension(message["height"], "height")
             if "mode" in message:
                 _validate_mode(message["mode"])
+            if "execution" in message:
+                _validate_execution(message["execution"])
         elif "code" in message:
             _validate_text(message["code"], "code", max_chars=128)
         return message
@@ -287,7 +285,7 @@ def validate_response_message(message):
     _require_keys(
         message,
         ("msg_type", "values", "cropped", "mode"),
-        ("inference_ms",),
+        ("inference_ms", "stage_ms", "execution"),
     )
     _validate_mode(message["mode"])
     if type(message["cropped"]) is not bool:
@@ -310,7 +308,30 @@ def validate_response_message(message):
             or float(inference_ms) < 0.0
         ):
             raise ZmqProtocolError("prediction inference time must be non-negative")
+    if "execution" in message:
+        _validate_execution(message["execution"])
+    if "stage_ms" in message:
+        stages = message["stage_ms"]
+        if not isinstance(stages, dict) or set(stages) != {"sampling", "model", "decode"}:
+            raise ZmqProtocolError("prediction stage times must contain sampling, model and decode")
+        for duration in stages.values():
+            if (
+                isinstance(duration, bool)
+                or not isinstance(duration, (int, float, np.number))
+                or not math.isfinite(float(duration))
+                or float(duration) < 0.0
+            ):
+                raise ZmqProtocolError("prediction stage times must be finite and non-negative")
     return message
+
+
+def _validate_execution(execution):
+    if not isinstance(execution, dict):
+        raise ZmqProtocolError("execution must be an object")
+    _require_keys(execution, ("provider", "fallback_reason"))
+    if execution["provider"] not in ("CUDAExecutionProvider", "CPUExecutionProvider"):
+        raise ZmqProtocolError("execution provider is unsupported")
+    _validate_text(execution["fallback_reason"], "fallback_reason")
 
 
 def _validate_event_metadata(message):

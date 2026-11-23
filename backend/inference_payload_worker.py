@@ -36,6 +36,7 @@ class InferencePayloadWorker(QThread):
         )
         self._last_drop_report_at = 0.0
         self._reported_drops = 0
+        self._reported_selected = 0
         self.processor = InferencePayloadProcessor(
             width=width,
             height=height,
@@ -67,19 +68,25 @@ class InferencePayloadWorker(QThread):
 
     def _report_adaptive_drops(self):
         dropped = self._queue_consumer.dropped_windows
-        if dropped <= self._reported_drops:
-            return
+        selected = self._queue_consumer.selected_windows
         now = time.perf_counter()
         if now - self._last_drop_report_at < 5.0:
             return
+        interval_dropped = dropped - self._reported_drops
+        interval_selected = selected - self._reported_selected
+        total = interval_dropped + interval_selected
         LOGGER.info(
             "Adaptive inference queue dropped %s stale window(s); "
+            "selected=%s, coalesced=%.1f%% (consumer only); "
             "processing EWMA %.2f ms, arrival EWMA %.2f ms",
-            dropped - self._reported_drops,
+            interval_dropped,
+            interval_selected,
+            100.0 * interval_dropped / total if total else 0.0,
             _milliseconds(self._queue_consumer.processing_ewma_s),
             _milliseconds(self._queue_consumer.arrival_ewma_s),
         )
         self._reported_drops = dropped
+        self._reported_selected = selected
         self._last_drop_report_at = now
 
 

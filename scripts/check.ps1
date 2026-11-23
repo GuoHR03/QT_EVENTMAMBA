@@ -59,9 +59,7 @@ Invoke-Checked `
     $DevPython `
     @("tools\validate_asset_manifest.py")
 Invoke-Checked "Validate Windows inference artifacts" $DevPython @(
-    "tools\validate_windows_inference_artifacts.py",
-    "--randla-ellipse", "artifacts\eventmamba_ellipse_randla_native.onnx",
-    "--randla-matrix", "artifacts\eventmamba_ellipse_randla_matrix_A.npy"
+    "tools\validate_windows_inference_artifacts.py"
 )
 
 $env:PYTHONUTF8 = "1"

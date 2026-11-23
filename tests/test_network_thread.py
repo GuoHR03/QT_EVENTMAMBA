@@ -11,6 +11,61 @@ from backend.protocol import LOCAL_ROI_CONTEXT, LOCAL_TIMING_CONTEXT
 from backend.zmq_protocol import ZmqProtocolError, decode_message, encode_message
 
 
+@pytest.mark.parametrize("stage", ["context", "socket", "options", "connect"])
+def test_initialization_failure_reports_error_and_cleans_partial_resources(monkeypatch, stage):
+    closed, terminated, messages = [], [], []
+
+    class Socket:
+        def setsockopt(self, *args):
+            if stage == "options":
+                raise RuntimeError("socket option failed")
+
+        def connect(self, endpoint):
+            if stage == "connect":
+                raise RuntimeError("socket connect failed")
+
+        def close(self, linger):
+            closed.append(linger)
+
+    class Context:
+        def socket(self, kind):
+            if stage == "socket":
+                raise RuntimeError("socket creation failed")
+            return Socket()
+
+        def term(self):
+            terminated.append(True)
+
+    def factory():
+        if stage == "context":
+            raise RuntimeError("context creation failed")
+        return Context()
+
+    monkeypatch.setattr("backend.NetworkThread.zmq.Context", factory)
+    thread = NetworkThread(queue.Queue())
+    generation = thread.invalidate_generation()
+    thread.result_signal.connect(lambda *args: messages.append(args))
+    thread.run()
+
+    assert len(messages) == 1
+    assert "failed" in messages[0][0]
+    assert messages[0][2] is generation
+    assert closed == ([0] if stage in ("options", "connect") else [])
+    assert terminated == ([] if stage == "context" else [True])
+    assert thread.socket is None and thread.context is None
+
+
+def test_stop_before_run_does_not_allocate_network_resources(monkeypatch):
+    def unexpected_context():
+        raise AssertionError("Stopped thread must not create a context")
+
+    monkeypatch.setattr("backend.NetworkThread.zmq.Context", unexpected_context)
+    thread = NetworkThread(queue.Queue())
+    thread.stop()
+    thread.run()
+    assert thread.context is None and thread.socket is None
+
+
 def _write_tripwire(path):
     Path(path).write_text("executed", encoding="utf-8")
 
@@ -218,12 +273,25 @@ def test_network_thread_attaches_latency_breakdown_to_prediction():
     )
 
     assert result["latency_ms"] == {
+        "window_wait": pytest.approx(100.0),
         "payload_build": pytest.approx(100.0),
         "queue_wait": pytest.approx(300.0),
         "zmq": pytest.approx(200.0),
         "inference": 100.0,
         "end_to_end": pytest.approx(800.0),
     }
+
+
+def test_network_thread_preserves_stage_breakdown_without_changing_total_latency():
+    stages = {"sampling": 5.0, "model": 10.0, "decode": 1.0}
+    result = NetworkThread._attach_request_context(
+        {"msg_type": "PREDICTION", "inference_ms": 20.0, "stage_ms": stages},
+        {"timing": {"window_ready_at": 1.0, "request_sent_at": 1.0}},
+        now=1.1,
+    )
+    assert {name: result["latency_ms"][name] for name in stages} == stages
+    assert result["latency_ms"]["inference"] == 20.0
+    assert result["latency_ms"]["zmq"] == pytest.approx(80.0)
 
 
 def test_network_thread_rejects_malicious_pickle_response_without_execution(tmp_path):

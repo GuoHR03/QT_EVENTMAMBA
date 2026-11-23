@@ -14,6 +14,11 @@ def run_packaged_runtime_smoke_test():
     import metavision_core.event_io
     import metavision_sdk_core
     import metavision_sdk_cv
+    import metavision_hal
+
+    for method in ("log_raw_data", "stop_log_raw_data"):
+        if not callable(getattr(metavision_hal.I_EventsStream, method, None)):
+            raise RuntimeError(f"Metavision RAW recording method missing: {method}")
 
     from backend.noise_filter import NoiseFilterPipeline
     from backend.renderer_factory import create_metavision_renderer

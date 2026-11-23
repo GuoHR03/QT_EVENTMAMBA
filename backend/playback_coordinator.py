@@ -1,4 +1,5 @@
 import logging
+from contextlib import ExitStack
 import queue
 from threading import Event, RLock
 
@@ -285,6 +286,31 @@ class PlaybackCoordinator:
         )
 
     def _apply_runtime_config(self, previous, config):
+        # Keep frames from observing an intermediate generator/filter while a
+        # later configuration step can still fail and require restoration.
+        with ExitStack() as transactions:
+            for participant in (self.renderer, self.noise_filter):
+                transaction = getattr(participant, "configuration_transaction", None)
+                if callable(transaction):
+                    transactions.enter_context(transaction())
+            self._apply_runtime_config_locked(previous, config)
+
+    def _apply_runtime_config_locked(self, previous, config):
+        snapshots = []
+        for participant in (self.renderer, self.noise_filter):
+            snapshot = getattr(participant, "snapshot_state", None)
+            restore = getattr(participant, "restore_state", None)
+            if callable(snapshot) and callable(restore):
+                snapshots.append((restore, snapshot()))
+        try:
+            self._update_runtime_components(previous, config)
+        except Exception:
+            # Restore the original objects without allocating replacements.
+            for restore, snapshot in reversed(snapshots):
+                restore(snapshot)
+            raise
+
+    def _update_runtime_components(self, previous, config):
         roi_changed = previous.roi != config.roi
         if self.renderer is not None and (
             previous.palette != config.palette or previous.fps != config.fps
@@ -297,6 +323,7 @@ class PlaybackCoordinator:
         if (
             previous.noise_filter_type != config.noise_filter_type
             or previous.noise_filter_threshold_us != config.noise_filter_threshold_us
+            or bool(getattr(self.noise_filter, "needs_retry", False))
         ):
             self.noise_filter.update_settings(
                 config.noise_filter_type,

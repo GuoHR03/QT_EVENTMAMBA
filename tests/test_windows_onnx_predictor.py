@@ -7,14 +7,12 @@ import pytest
 from backend.windows_onnx_predictor import (
     FPS_CONTRACT_LEGACY,
     FPS_CONTRACT_NATIVE,
-    FPS_CONTRACT_RANDLA,
     WindowsOnnxCenterPredictor,
     WindowsOnnxEllipsePredictor,
     WindowsOnnxPredictorRuntime,
     _model_input_contract,
     build_fps_inputs,
     build_fps_starts,
-    build_random_sample_inputs,
     furthest_point_sample_indices,
 )
 
@@ -58,23 +56,6 @@ def test_build_fps_starts_match_legacy_stage_start_indices():
     assert starts.tolist() == [[fps0[0, 0], fps1[0, 0], fps2[0, 0]]]
 
 
-def test_build_random_sample_inputs_are_unique_sorted_and_deterministic():
-    first = build_random_sample_inputs(np.random.default_rng(2026))
-    second = build_random_sample_inputs(np.random.default_rng(2026))
-
-    for actual, repeated, population, count in zip(
-        first,
-        second,
-        (1024, 512, 256),
-        (512, 256, 128),
-    ):
-        assert actual.shape == (1, count)
-        assert actual.dtype == np.int64
-        assert actual.flags.c_contiguous
-        assert np.array_equal(actual, repeated)
-        assert len(np.unique(actual)) == count
-        assert np.all(actual[:, 1:] > actual[:, :-1])
-        assert np.all((actual >= 0) & (actual < population))
 
 
 class FakeModelInput:
@@ -103,18 +84,10 @@ def test_model_input_contract_accepts_native_and_legacy_shapes():
             ("fps2", [1, 128], "tensor(int64)"),
         ]
     )
-    randla = _model_inputs(
-        [
-            ("events", [1, 3, 1024], "tensor(float)"),
-            ("sample0", [1, 512], "tensor(int64)"),
-            ("sample1", [1, 256], "tensor(int64)"),
-            ("sample2", [1, 128], "tensor(int64)"),
-        ]
-    )
+
 
     assert _model_input_contract(native, "center") == FPS_CONTRACT_NATIVE
     assert _model_input_contract(legacy, "center") == FPS_CONTRACT_LEGACY
-    assert _model_input_contract(randla, "ellipse") == FPS_CONTRACT_RANDLA
 
 
 @pytest.mark.parametrize(
@@ -209,29 +182,13 @@ def test_center_predictor_native_contract_never_runs_python_fps(monkeypatch):
     assert predictor.predict(events) == [0.25, 0.75]
 
 
-def test_predictor_builds_randla_random_sample_inputs():
-    class FakeSession:
-        def run(self, output_names, inputs):
-            assert output_names is None
-            assert set(inputs) == {"events", "sample0", "sample1", "sample2"}
-            assert inputs["sample0"].shape == (1, 512)
-            assert inputs["sample1"].shape == (1, 256)
-            assert inputs["sample2"].shape == (1, 128)
-            return [np.zeros((1, 1024), dtype=np.float32)]
-
-    predictor = object.__new__(WindowsOnnxEllipsePredictor)
-    predictor.session = FakeSession()
-    predictor.rng = np.random.default_rng(2026)
-    predictor.fps_contract = FPS_CONTRACT_RANDLA
-
-    output = predictor.run_model(np.zeros((1024, 3), dtype=np.float32))
-
-    assert output.shape == (1, 1024)
 
 
+@pytest.mark.parametrize("output_shape", [(1, 2), ("batch", 2), (None, 2), (1, 5), (2, 2)])
 def test_native_predictor_warms_up_without_consuming_live_rng(
     monkeypatch,
     tmp_path,
+    output_shape,
 ):
     runs = []
 
@@ -248,6 +205,9 @@ def test_native_predictor_warms_up_without_consuming_live_rng(
 
         def get_providers(self):
             return ["CUDAExecutionProvider"]
+
+        def get_outputs(self):
+            return _model_inputs([("prediction", list(output_shape), "tensor(float)")])
 
         def get_inputs(self):
             return _model_inputs(
@@ -276,6 +236,11 @@ def test_native_predictor_warms_up_without_consuming_live_rng(
     model_path.write_bytes(b"model")
     library_path.write_bytes(b"library")
 
+    if output_shape[1] != 2 or isinstance(output_shape[0], int) and output_shape[0] != 1:
+        with pytest.raises(RuntimeError, match="Center model must"):
+            WindowsOnnxCenterPredictor(model_path, library_path, seed=7)
+        assert runs == []
+        return
     predictor = WindowsOnnxCenterPredictor(model_path, library_path, seed=7)
 
     assert len(runs) == 1
@@ -286,28 +251,33 @@ def test_native_predictor_warms_up_without_consuming_live_rng(
     assert runs[1]["fps_starts"].tolist() == [[967, 320, 175]]
 
 
-def test_ellipse_predictor_decodes_onnx_vector(monkeypatch):
-    predictor = object.__new__(WindowsOnnxEllipsePredictor)
-    predictor.matrix_a = np.ones((2, 2), dtype=np.float32)
-    monkeypatch.setattr(
-        predictor,
-        "run_model",
-        lambda _events: np.asarray([[1.0, 1.0, 0.0, 0.0]], dtype=np.float32),
-    )
 
-    result = predictor.predict(np.zeros((1024, 3), dtype=np.float32))
 
-    assert len(result) == 5
 
 
 def test_windows_runtime_switches_to_ellipse_predictor():
     runtime = object.__new__(WindowsOnnxPredictorRuntime)
-    center = object()
-    ellipse = object()
+    center = SimpleNamespace(load_message="center")
+    ellipse = SimpleNamespace(load_message="ellipse")
     runtime.predictors = {"center": center, "ellipse": ellipse}
+    runtime._factories = {"center": lambda: center, "ellipse": lambda: ellipse}
     runtime.current_mode = "center"
     runtime.predictor = center
 
     assert runtime.set_mode("ellipse") is True
     assert runtime.current_mode == "ellipse"
     assert runtime.predictor is ellipse
+
+
+@pytest.mark.parametrize("output", [
+    np.zeros((2, 2), dtype=np.float32),
+    np.zeros((1, 5), dtype=np.float32),
+    np.array([[np.nan, .5]], dtype=np.float32),
+])
+def test_center_rejects_invalid_actual_output_even_when_metadata_is_symbolic(output):
+    predictor = object.__new__(WindowsOnnxCenterPredictor)
+    predictor.session = SimpleNamespace(run=lambda *_args: [output])
+    predictor.rng = np.random.default_rng(7)
+    predictor.fps_contract = FPS_CONTRACT_NATIVE
+    with pytest.raises(RuntimeError, match="invalid output"):
+        predictor.predict(np.zeros((1024, 3), dtype=np.float32))

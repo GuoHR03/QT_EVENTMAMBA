@@ -24,7 +24,6 @@ class MainViewState:
         self.view.start_camera_button.setText("停止播放" if file_mode else "停止相机")
         self._set_button_role(self.view.start_camera_button, "primary")
         self._set_status("camera", "运行中", "active")
-        self.set_recording_stopped(enabled=not file_mode)
 
     def set_camera_stopped(self):
         controller = getattr(self.view, "controller", None)
@@ -32,6 +31,12 @@ class MainViewState:
         self.view.start_camera_button.setText("开始播放" if file_mode else "启动相机")
         self._set_button_role(self.view.start_camera_button, "primary")
         self._set_status("camera", "已停止", "idle")
+
+    def set_camera_error(self):
+        self.view.start_camera_button.setText("重试启动")
+        self._set_button_role(self.view.start_camera_button, "primary")
+        self.set_recording_stopped(enabled=False)
+        self._set_status("camera", "播放错误", "danger")
 
     def set_recording_running(self):
         self.view.record_button.setEnabled(True)
@@ -51,6 +56,7 @@ class MainViewState:
         self.view.unload_model_button.setEnabled(False)
         self.view.restart_model_button.setEnabled(False)
         self.view.select_weight_button.setEnabled(False)
+        self._set_model_catalog_enabled(False)
         self.view.load_model_button.setText("启动中...")
         self._set_status("model", "推理启动中", "pending")
 
@@ -60,6 +66,7 @@ class MainViewState:
         self.view.unload_model_button.setEnabled(True)
         self.view.restart_model_button.setEnabled(True)
         self.view.select_weight_button.setEnabled(False)
+        self._set_model_catalog_enabled(False)
         self._set_status("model", "推理运行中", "active")
 
     def set_model_stopping(self):
@@ -67,6 +74,7 @@ class MainViewState:
         self.view.unload_model_button.setEnabled(False)
         self.view.restart_model_button.setEnabled(False)
         self.view.select_weight_button.setEnabled(False)
+        self._set_model_catalog_enabled(False)
         self.view.unload_model_button.setText("停止中...")
         self._set_status("model", "推理停止中", "pending")
 
@@ -75,6 +83,7 @@ class MainViewState:
         self.view.unload_model_button.setEnabled(False)
         self.view.restart_model_button.setEnabled(False)
         self.view.select_weight_button.setEnabled(True)
+        self._set_model_catalog_enabled(True)
         self.view.load_model_button.setText("启动推理")
         self.view.unload_model_button.setText("停止推理")
         self.view.restart_model_button.setText("重启推理")
@@ -88,21 +97,17 @@ class MainViewState:
         self.view.unload_model_button.setEnabled(True)
         self.view.restart_model_button.setEnabled(True)
         self.view.select_weight_button.setEnabled(False)
+        self._set_model_catalog_enabled(False)
         self.view.load_model_button.setText("重试启动")
         self.view.unload_model_button.setText("清理服务")
         self.view.restart_model_button.setText("重试重启")
         self._set_button_role(self.view.load_model_button, "primary")
         self._set_status("model", "推理错误", "danger")
 
-    # Compatibility names for callers that still use model load terminology.
-    def set_model_loading(self):
-        self.set_model_starting()
-
-    def set_model_loaded(self):
-        self.set_model_running()
-
-    def set_model_unloaded(self):
-        self.set_model_stopped()
+    def _set_model_catalog_enabled(self, enabled):
+        combo = getattr(self.view, "deployed_model_combo", None)
+        if combo is not None:
+            combo.setEnabled(enabled)
 
     def set_live_camera(self):
         self.view.input_file_label.setText("实时相机")

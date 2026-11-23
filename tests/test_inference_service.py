@@ -12,10 +12,11 @@ from backend.inference_service import (
     STATE_STOPPED,
     STATE_STOPPING,
     InferenceService,
-    _expected_ready_pid,
-    _finite_positive_timeout,
 )
 from backend.backend_healthcheck import StartupCancelledError
+from backend.lifecycle import LifecycleStateMachine
+from backend.inference_backend_runtime import finite_positive_timeout
+from backend.backend_startup import expected_ready_pid
 from backend.settings import (
     DEFAULT_CENTER_ONNX_MODEL,
     DEFAULT_ELLIPSE_MATRIX,
@@ -36,9 +37,9 @@ def _touch(root, relative_path):
 def test_source_windows_backend_uses_nonce_instead_of_launcher_pid():
     process = type("Process", (), {"pid": 1234})()
 
-    assert _expected_ready_pid(process, "windows", frozen=False) is None
-    assert _expected_ready_pid(process, "windows", frozen=True) == 1234
-    assert _expected_ready_pid(process, "wsl", frozen=True) is None
+    assert expected_ready_pid(process, "windows", frozen=False) is None
+    assert expected_ready_pid(process, "windows", frozen=True) == 1234
+    assert expected_ready_pid(process, "wsl", frozen=True) is None
 
 
 def _windows_service(root, frozen):
@@ -61,20 +62,14 @@ def _windows_service(root, frozen):
 
 def _initialize_lifecycle(service, backend_process=None):
     service.frame_queue = object()
-    service.prediction_signal = type(
-        "PredictionSignal",
-        (),
-        {"emit": lambda self, value: None},
-    )()
+    service.prediction_callback = lambda result, timestamp, generation: None
     service.network_thread = None
     service.backend_process = backend_process
-    service._state = STATE_STOPPED
-    service._state_callback = None
-    service.last_error = None
     service._instance_nonce = None
     service._startup_cancelled = threading.Event()
     service._cancel_latched = False
     service._state_lock = threading.RLock()
+    service._lifecycle = LifecycleStateMachine(lock=service._state_lock)
     service._backend_operation_lock = threading.Lock()
     service._backend_operation = None
     service._backend_ready = False
@@ -90,7 +85,7 @@ def test_source_ui_keeps_python_and_windows_backend_script(tmp_path):
 
     command = service._build_windows_command(
         str(tmp_path),
-        str(tmp_path / "checkpoint" / "center.pth"),
+        str(tmp_path / DEFAULT_CENTER_ONNX_MODEL),
         "center",
         5555,
     )
@@ -133,7 +128,7 @@ def test_frozen_ui_reports_missing_backend_executable_instead_of_python(tmp_path
     with pytest.raises(FileNotFoundError) as exc_info:
         service._build_windows_command(
             str(tmp_path),
-            str(tmp_path / "checkpoint" / "center.pth"),
+            str(tmp_path / DEFAULT_CENTER_ONNX_MODEL),
             "center",
             5555,
         )
@@ -159,10 +154,11 @@ def test_is_running_requires_network_thread_and_backend_process():
     service = InferenceService.__new__(InferenceService)
     service.network_thread = FakeThread()
     service.backend_process = FakeBackend()
-    service._state = STATE_RUNNING
-    service._state_callback = lambda state, error: transitions.append((state, error))
-    service.last_error = None
     service._state_lock = threading.RLock()
+    service._lifecycle = LifecycleStateMachine(
+        initial=STATE_RUNNING, lock=service._state_lock,
+        callback=lambda state, error: transitions.append((state, error)),
+    )
 
     assert service.is_running()
 
@@ -175,51 +171,23 @@ def test_is_running_requires_network_thread_and_backend_process():
 
 @pytest.mark.parametrize("value", (0, -1, float("inf"), float("nan"), "bad"))
 def test_ready_timeout_falls_back_to_finite_positive_default(value):
-    assert _finite_positive_timeout(value, 180) == 180.0
-
-
-def test_restart_waits_for_stop_before_starting_again():
-    events = []
-    service = InferenceService.__new__(InferenceService)
-    service.weights_path = "model.onnx"
-    service.prediction_mode = "center"
-    service.stop_network = lambda: events.append("network stopped")
-    service.restart_backend = lambda *args, **kwargs: events.append(
-        ("backend restarted", args, kwargs)
-    )
-    service.start_network = lambda *args, **kwargs: events.append(
-        ("network started", args, kwargs)
-    )
-
-    InferenceService.restart(service, prediction_mode="ellipse", port=6000)
-
-    assert events[0] == "network stopped"
-    assert events[1] == (
-        "backend restarted",
-        ("ellipse",),
-        {"port": 6000, "host": "127.0.0.1"},
-    )
-    assert events[2] == (
-        "network started",
-        (),
-        {"port": 6000, "host": "127.0.0.1"},
-    )
+    assert finite_positive_timeout(value, 180) == 180.0
 
 
 def test_cancel_start_only_interrupts_starting_state():
     service = _initialize_lifecycle(InferenceService.__new__(InferenceService))
-    service._state = STATE_STARTING
+    service._set_state(STATE_STARTING)
 
     assert service.cancel_start()
     assert service._startup_cancelled.is_set()
 
-    service._state = STATE_STOPPING
+    service._set_state(STATE_STOPPING)
     service._backend_operation = "restart"
     service._startup_cancelled.clear()
     assert service.cancel_start()
     assert service._startup_cancelled.is_set()
 
-    service._state = STATE_STOPPED
+    service._set_state(STATE_STOPPED)
     service._backend_operation = None
     service._startup_cancelled.clear()
     assert not service.cancel_start()
@@ -324,7 +292,7 @@ def test_network_thread_is_created_and_destroyed_by_network_phase_caller(
         FakeBackend(),
     )
     service._backend_ready = True
-    service._state = STATE_STARTING
+    service._set_state(STATE_STARTING)
 
     network = service.start_network(start_paused=True)
     assert network is service.network_thread
@@ -387,7 +355,8 @@ def test_network_stop_failure_keeps_live_thread_handle():
     assert thread.interruption_requested
 
 
-def test_restart_cancelled_while_stopping_never_starts_backend():
+@pytest.mark.parametrize("selected_path", [None, "new_ellipse.onnx"])
+def test_restart_cancelled_while_stopping_never_starts_backend(selected_path):
     service = _initialize_lifecycle(InferenceService.__new__(InferenceService))
     service.weights_path = "model.onnx"
     stop_entered = threading.Event()
@@ -407,7 +376,7 @@ def test_restart_cancelled_while_stopping_never_starts_backend():
 
     def restart():
         try:
-            service.restart_backend("ellipse")
+            service.restart_backend("ellipse", weights_path=selected_path)
         except Exception as exc:
             outcome.append(exc)
 
@@ -426,6 +395,18 @@ def test_restart_cancelled_while_stopping_never_starts_backend():
     assert stop_calls == ["stop", "stop"]
     assert service.state == STATE_STOPPED
     assert service._backend_operation is None
+
+
+def test_restart_without_selection_reuses_last_model_for_legacy_callers():
+    service = _initialize_lifecycle(InferenceService.__new__(InferenceService))
+    service.weights_path = "last_model.onnx"
+    launches = []
+    service._stop_backend_locked = lambda: None
+    service._start_backend_locked = lambda *args: launches.append(args)
+
+    service.restart_backend("center")
+
+    assert launches == [("last_model.onnx", "center", 5555, "127.0.0.1")]
 
 
 def test_stop_backend_cancels_and_serializes_with_inflight_start():
@@ -482,3 +463,31 @@ def test_stop_backend_cancels_and_serializes_with_inflight_start():
     assert events == ["backend starting", "backend stopped", "backend stopped"]
     assert service.state == STATE_STOPPED
     assert service._backend_operation is None
+
+
+def test_async_network_stop_keeps_handle_until_join_and_retries(monkeypatch):
+    import queue
+    from types import SimpleNamespace
+    import backend.qt_thread_join as joins
+    callbacks, deleted = [], []
+    class Join:
+        def __init__(self, thread, timeout, callback):
+            callbacks.append(callback)
+    monkeypatch.setattr(joins, 'AsyncThreadJoin', Join)
+    service = InferenceService(queue.Queue())
+    thread = SimpleNamespace(stop=lambda: None, requestInterruption=lambda: None,
+                             deleteLater=lambda: deleted.append(True))
+    service.network_thread = thread
+    results = []
+    service.stop_network_async(results.append)
+    assert service.network_thread is thread
+    assert results == []
+    callbacks.pop()(False)
+    assert isinstance(results[0], RuntimeError)
+    assert service.network_thread is thread
+    assert not deleted
+    service.stop_network_async(results.append)
+    callbacks.pop()(True)
+    assert results[-1] is None
+    assert service.network_thread is None
+    assert deleted == [True]

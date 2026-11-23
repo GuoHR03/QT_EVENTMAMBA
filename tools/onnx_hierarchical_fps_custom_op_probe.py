@@ -17,19 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.windows_onnx_runtime import prepare_windows_cuda_runtime
-
-
-def _fps_indices(points, count, start):
-    points = np.asarray(points, dtype=np.float32)
-    centroids = np.zeros(count, dtype=np.int64)
-    distance = np.full(len(points), np.float32(1e10), dtype=np.float32)
-    farthest = int(start)
-    for index in range(count):
-        centroids[index] = farthest
-        delta = points - points[farthest]
-        distance = np.minimum(distance, np.sum(delta * delta, axis=1))
-        farthest = int(np.argmax(distance))
-    return centroids
+from backend.pointnet_sampling import farthest_point_indices as _fps_indices
 
 
 def _reference(events, starts):

@@ -71,7 +71,7 @@ DLL, use an ignored build directory together with `-NoDeploy`:
 ```
 
 The release packaging entry point and final asset checks are documented in
-[`PACKAGING.md`](../../PACKAGING.md). This file focuses only on custom-operator
+[`PACKAGING.md`](../../docs/PACKAGING.md). This file focuses only on custom-operator
 development.
 
 ### Build the DLL and run standalone probes

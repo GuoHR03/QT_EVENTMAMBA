@@ -130,6 +130,7 @@ class H5Source(EventSource):
             fps=context.fps,
             is_running=context.is_running,
             handle_frame_events=event_pipeline.process_events,
+            event_pipeline=event_pipeline,
             now=time.perf_counter,
             sleep=time.sleep,
             replay_factor=context.replay_factor,

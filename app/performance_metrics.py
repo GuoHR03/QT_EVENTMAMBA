@@ -16,6 +16,10 @@ class PerformanceSnapshot:
     end_to_end_p95_ms: float
     frame_count: int
     prediction_count: int
+    sampling_p95_ms: float = 0.0
+    model_p95_ms: float = 0.0
+    decode_p95_ms: float = 0.0
+    window_wait_p95_ms: float = 0.0
 
     @property
     def has_activity(self):
@@ -27,10 +31,14 @@ class PerformanceSnapshot:
             f"display={self.display_fps:.1f} fps, "
             f"prediction={self.prediction_fps:.1f} fps, "
             f"UI p95={self.display_p95_ms:.2f} ms, "
+            f"window wait p95={self.window_wait_p95_ms:.2f} ms, "
             f"payload p95={self.payload_build_p95_ms:.2f} ms, "
             f"queue p95={self.queue_wait_p95_ms:.2f} ms, "
             f"ZMQ p95={self.zmq_p95_ms:.2f} ms, "
-            f"ONNX p95={self.inference_p95_ms:.2f} ms, "
+            f"predict p95={self.inference_p95_ms:.2f} ms, "
+            f"sampling p95={self.sampling_p95_ms:.2f} ms, "
+            f"model p95={self.model_p95_ms:.2f} ms, "
+            f"decode p95={self.decode_p95_ms:.2f} ms, "
             f"end-to-end p95={self.end_to_end_p95_ms:.2f} ms"
         )
 
@@ -48,10 +56,14 @@ class PerformanceMetrics:
         self._latency_samples = {
             name: deque(maxlen=max_samples)
             for name in (
+                "window_wait",
                 "payload_build",
                 "queue_wait",
                 "zmq",
                 "inference",
+                "sampling",
+                "model",
+                "decode",
                 "end_to_end",
             )
         }
@@ -102,6 +114,10 @@ class PerformanceMetrics:
             end_to_end_p95_ms=latency_p95["end_to_end"],
             frame_count=len(self._frame_times),
             prediction_count=len(self._prediction_times),
+            sampling_p95_ms=latency_p95["sampling"],
+            model_p95_ms=latency_p95["model"],
+            decode_p95_ms=latency_p95["decode"],
+            window_wait_p95_ms=latency_p95["window_wait"],
         )
 
 

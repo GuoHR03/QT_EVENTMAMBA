@@ -11,12 +11,15 @@ import numpy as np
 from backend.adaptive_inference_queue import AdaptiveInferenceQueueConsumer
 from backend.event_pipeline import EventWindowSlicer, InferenceWindow
 from backend.event_processing import EVENT_CD_DTYPE, build_inference_payload
+from backend.pointnet_sampling import pointnet_fps_inputs
 
 
 BENCHMARKS = {
     "payload_build_50k_ms": 30.0,
     "window_slice_50k_ms": 12.0,
+    "window_slice_fragmented_50k_ms": 30.0,
     "adaptive_coalesce_10_us": 250.0,
+    "pointnet_fps_1024_ms": 25.0,
 }
 
 
@@ -43,6 +46,7 @@ def _median_duration(operation, repeats, scale):
 def run_benchmarks(repeats=7):
     events = _events()
     rng = np.random.default_rng(12345)
+    points = rng.random((1024, 3), dtype=np.float32)
 
     def build_payload():
         payload = build_inference_payload(
@@ -61,6 +65,19 @@ def run_benchmarks(repeats=7):
             raise RuntimeError("window benchmark produced unexpected chunks")
 
     sample = events[:1]
+    fragmented_events = events.copy()
+    fragmented_events["t"] = np.arange(len(events))
+    batches = np.array_split(fragmented_events, 500)
+
+    def slice_fragmented_windows():
+        slicer = EventWindowSlicer(20000)
+        chunks = []
+        for batch in batches:
+            chunks.extend(slicer.consume(batch))
+        chunks.extend(slicer.consume(None, completed_until_us=60000))
+        if [len(chunk) for chunk in chunks] != [20000, 20000, 10000]:
+            raise RuntimeError("fragmented window benchmark lost events")
+
     stop_signal = object()
 
     def coalesce_queue():
@@ -87,8 +104,14 @@ def run_benchmarks(repeats=7):
                 raise RuntimeError("adaptive queue benchmark did not coalesce")
 
     return {
+        "pointnet_fps_1024_ms": _median_duration(
+            lambda: pointnet_fps_inputs(points, starts=(7, 15, 23)), repeats, 1000.0
+        ),
         "payload_build_50k_ms": _median_duration(build_payload, repeats, 1000.0),
         "window_slice_50k_ms": _median_duration(slice_windows, repeats, 1000.0),
+        "window_slice_fragmented_50k_ms": _median_duration(
+            slice_fragmented_windows, repeats, 1000.0
+        ),
         "adaptive_coalesce_10_us": (
             _median_duration(coalesce_queue, repeats, 1000000.0) / 200.0
         ),

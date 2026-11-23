@@ -154,6 +154,51 @@ def test_response_round_trip(message):
     assert _round_trip_response(message) == message
 
 
+@pytest.mark.parametrize("kind", ["STATUS", "PREDICTION"])
+@pytest.mark.parametrize("execution", [
+    {"provider": "CUDAExecutionProvider", "fallback_reason": ""},
+    {"provider": "CPUExecutionProvider", "fallback_reason": "device lost"},
+])
+def test_execution_metadata_round_trip(kind, execution):
+    message = ({"msg_type": kind, "message": "configured"} if kind == "STATUS" else
+               {"msg_type": kind, "values": [.2, .3], "mode": "center", "cropped": True})
+    message["execution"] = execution
+    assert _round_trip_response(message) == message
+
+
+@pytest.mark.parametrize("execution", [None, [], {},
+    {"provider": "unknown", "fallback_reason": ""},
+    {"provider": "CPUExecutionProvider", "fallback_reason": 1},
+    {"provider": "CPUExecutionProvider", "fallback_reason": "x" * (wire.MAX_TEXT_CHARS + 1)},
+    {"provider": "CPUExecutionProvider", "fallback_reason": "", "extra": True},
+])
+def test_execution_metadata_rejects_invalid_fields(execution):
+    with pytest.raises(wire.ZmqProtocolError):
+        wire.validate_response_message({"msg_type": "STATUS", "message": "configured", "execution": execution})
+
+
+@pytest.mark.parametrize("stages", [
+    None, [], {}, {"sampling": 1.0, "model": 2.0},
+    {"sampling": True, "model": 2.0, "decode": 0.0},
+    {"sampling": -1.0, "model": 2.0, "decode": 0.0},
+    {"sampling": 1.0, "model": float("nan"), "decode": 0.0},
+    {"sampling": 1.0, "model": 2.0, "decode": float("inf")},
+    {"sampling": 1.0, "model": 2.0, "decode": 0.0, "extra": 0.0},
+])
+def test_prediction_rejects_invalid_stage_timings(stages):
+    message = {"msg_type": "PREDICTION", "values": [.25, .75],
+               "cropped": True, "mode": "center", "stage_ms": stages}
+    with pytest.raises(wire.ZmqProtocolError, match="stage times"):
+        wire.validate_response_message(message)
+
+
+def test_prediction_stage_timings_round_trip():
+    message = {"msg_type": "PREDICTION", "values": [.25, .75],
+               "cropped": True, "mode": "center",
+               "stage_ms": {"sampling": 1.0, "model": 2.0, "decode": 0.0}}
+    assert _round_trip_response(message) == message
+
+
 @pytest.mark.parametrize("inference_ms", [-1.0, float("nan"), float("inf"), True])
 def test_prediction_rejects_invalid_inference_timing(inference_ms):
     message = {

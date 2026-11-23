@@ -1,5 +1,6 @@
 # Windows inference client
 import queue
+import logging
 import time
 from threading import Event, Lock
 
@@ -17,6 +18,9 @@ from backend.zmq_protocol import (
     receive_response,
     send_request,
 )
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class NetworkThread(QThread):
@@ -52,9 +56,11 @@ class NetworkThread(QThread):
 
     def run(self):
         """与本机或 WSL 推理服务通信。"""
-        self.context = zmq.Context()
-        self._open_socket()
         try:
+            if self._stop_requested.is_set():
+                return
+            self.context = zmq.Context()
+            self._open_socket()
             while not self._stop_requested.is_set():
                 if not self._generation_enabled.wait(timeout=0.2):
                     continue
@@ -98,6 +104,12 @@ class NetworkThread(QThread):
                             request_generation,
                         )
                         self._reset_socket()
+        except Exception as exc:
+            if not self._stop_requested.is_set():
+                LOGGER.exception("Inference network thread failed")
+                self._emit_error_once(
+                    f"推理网络线程异常：{exc}", 0, self._generation, allow_paused=True,
+                )
         finally:
             self._close_socket()
             if self.context is not None:
@@ -236,6 +248,9 @@ class NetworkThread(QThread):
                 )
                 inference_ms = max(0.0, float(result.get("inference_ms", 0.0)))
                 result["latency_ms"] = {
+                    "window_wait": max(
+                        0.0, (payload_started_at - window_ready_at) * 1000.0
+                    ),
                     "payload_build": max(
                         0.0, (payload_ready_at - payload_started_at) * 1000.0
                     ),
@@ -248,6 +263,8 @@ class NetworkThread(QThread):
                         0.0, (response_received_at - window_ready_at) * 1000.0
                     ),
                 }
+                if "stage_ms" in result:
+                    result["latency_ms"].update(result["stage_ms"])
         return result
 
     def _close_socket(self):
@@ -272,12 +289,12 @@ class NetworkThread(QThread):
         self.result_signal.emit(result, timestamp, generation)
         return True
 
-    def _emit_error_once(self, message, timestamp, generation):
+    def _emit_error_once(self, message, timestamp, generation, allow_paused=False):
         with self._generation_lock:
             if (
                 self._stop_requested.is_set()
                 or generation is not self._generation
-                or not self._generation_enabled.is_set()
+                or (not allow_paused and not self._generation_enabled.is_set())
                 or message == self._last_error
             ):
                 return False

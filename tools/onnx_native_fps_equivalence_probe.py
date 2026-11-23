@@ -1,4 +1,4 @@
-"""Compare legacy precomputed-FPS models with native-FPS model rewrites."""
+"""Compare the center precomputed-FPS model with its native-FPS rewrite."""
 
 import argparse
 import json
@@ -101,15 +101,7 @@ def main():
     )
     parser.add_argument(
         "--native-center",
-        default="artifacts/eventmamba_center_native_fps.onnx",
-    )
-    parser.add_argument(
-        "--legacy-ellipse",
-        default="artifacts/sources/eventmamba_ellipse_selective_scan_cuda.onnx",
-    )
-    parser.add_argument(
-        "--native-ellipse",
-        default="artifacts/eventmamba_ellipse_native_fps.onnx",
+        default="artifacts/eventmamba_center.onnx",
     )
     parser.add_argument(
         "--custom-op-library",
@@ -127,8 +119,6 @@ def main():
         for key, value in {
             "legacy_center": args.legacy_center,
             "native_center": args.native_center,
-            "legacy_ellipse": args.legacy_ellipse,
-            "native_ellipse": args.native_ellipse,
             "library": args.custom_op_library,
             "sample": args.sample,
         }.items()
@@ -150,14 +140,6 @@ def main():
             "center",
             paths["legacy_center"],
             paths["native_center"],
-            paths["library"],
-            event_cases,
-            args.seed,
-        ),
-        _compare_pair(
-            "ellipse",
-            paths["legacy_ellipse"],
-            paths["native_ellipse"],
             paths["library"],
             event_cases,
             args.seed,

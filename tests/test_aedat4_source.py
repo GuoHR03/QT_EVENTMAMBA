@@ -1,5 +1,7 @@
 import queue
 
+import pytest
+
 import numpy as np
 
 from backend.aedat4_source import run_aedat4_replay_loop
@@ -278,3 +280,90 @@ def test_aedat4_inference_generation_change_keeps_same_roi_display_buffer():
         (1, 1, 1, 100),
         (2, 2, 1, 200),
     ]
+
+
+def _long_packet():
+    timestamps = np.concatenate((np.arange(0, 60000, 10), np.arange(60000, 600001, 20000)))
+    events = np.empty(len(timestamps), dtype=EVENT_CD_DTYPE)
+    events["x"], events["y"], events["p"], events["t"] = 200, 100, 1, timestamps
+    return events
+
+
+@pytest.mark.parametrize("fps", [1, 30, 240])
+@pytest.mark.parametrize("batch_size", [10000, 500])
+def test_large_packets_publish_windows_and_progress_at_replay_time(fps, batch_size):
+    events = _long_packet()
+    nn_queue = queue.Queue(maxsize=10)
+    renderer = FakeFrameGenerator()
+    now = [0.0]
+    progress, windows, delivery_times = [], [], []
+
+    def drain():
+        while not nn_queue.empty():
+            window = nn_queue.get_nowait()
+            assert int(window["t"][-1]) <= round(now[0] * 1000000)
+            windows.append(window)
+            delivery_times.append(now[0])
+
+    def sleep(seconds):
+        if progress:
+            assert progress[-1] <= round(now[0] * 1000000)
+        drain()
+        now[0] += seconds
+
+    batches = [FakeEventBatch(events[index:index + batch_size]) for index in range(0, len(events), batch_size)]
+    run_aedat4_replay_loop(FakeReader(batches), make_pipeline(renderer, nn_queue, 20000), fps,
+        lambda: True, sleep=sleep, now=lambda: now[0], progress_callback=progress.append)
+    drain()
+    dense = [window for window in windows if len(window) >= 1024]
+    assert [len(window) for window in dense] == [2000, 2000, 2000]
+    assert delivery_times[0] == pytest.approx(.02)
+    assert np.array_equal(np.concatenate(renderer.frames), events)
+    assert progress[-1] == 600000
+    assert now[0] == pytest.approx(.6)
+
+
+def test_stop_during_first_wait_does_not_publish_future_events():
+    running = [True]
+    nn_queue = queue.Queue(maxsize=10)
+    renderer = FakeFrameGenerator()
+    progress = []
+    run_aedat4_replay_loop(FakeReader([FakeEventBatch(_long_packet())]),
+        make_pipeline(renderer, nn_queue, 20000), 30, lambda: running[0],
+        now=lambda: 0.0, wait_for_stop=lambda seconds: running.__setitem__(0, False),
+        progress_callback=progress.append)
+    assert nn_queue.empty()
+    assert renderer.frames == progress == []
+
+
+def test_dynamic_speed_and_fps_preserve_inference_pacing():
+    now, speed, fps = [0.0], [1.0], [30]
+    windows = queue.Queue(maxsize=10)
+    deliveries = []
+    def sleep(seconds):
+        while not windows.empty():
+            deliveries.append(windows.get_nowait())
+        now[0] += seconds
+        speed[0], fps[0] = 2.0, 1
+    run_aedat4_replay_loop(FakeReader([FakeEventBatch(_long_packet())]),
+        make_pipeline(FakeFrameGenerator(), windows, 20000), 30, lambda: True,
+        now=lambda: now[0], sleep=sleep, replay_factor_getter=lambda: speed[0], fps_getter=lambda: fps[0])
+    assert now[0] == pytest.approx(.31)
+    assert [len(window) for window in deliveries if len(window) >= 1024] == [2000, 2000, 2000]
+
+
+@pytest.mark.parametrize("initial_fps", [1, 30])
+def test_raising_fps_never_moves_progress_backwards(initial_fps):
+    events = _long_packet()
+    now, fps = [0.0], [initial_fps]
+    renderer = FakeFrameGenerator()
+    progress = []
+    def sleep(seconds):
+        now[0] += seconds
+        fps[0] = 240
+    run_aedat4_replay_loop(FakeReader([FakeEventBatch(events)]),
+        make_pipeline(renderer, queue.Queue(), 20000), initial_fps, lambda: True,
+        now=lambda: now[0], sleep=sleep, fps_getter=lambda: fps[0], progress_callback=progress.append)
+    assert progress == sorted(progress)
+    assert np.array_equal(np.concatenate(renderer.frames), events)
+    assert now[0] == pytest.approx(.6)

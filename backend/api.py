@@ -1,5 +1,6 @@
 import queue
 import logging
+from typing import Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
@@ -7,6 +8,7 @@ from backend.camera_service import CameraService
 from backend.inference_service import InferenceService
 from backend.inference_session_coordinator import InferenceSessionCoordinator
 from backend.model_contract import MODE_CENTER
+from backend.playback_config import PlaybackConfig
 from backend.settings import DEFAULT_INFERENCE_HOST, DEFAULT_INFERENCE_PORT
 
 LOGGER = logging.getLogger(__name__)
@@ -18,7 +20,7 @@ class BackendAPI(QObject):
     prediction_signal = pyqtSignal(object, "qint64")
     _network_result_signal = pyqtSignal(object, "qint64", object)
     playback_finished_signal = pyqtSignal()
-    playback_progress_signal = pyqtSignal(int, int)
+    playback_progress_signal = pyqtSignal("qint64", "qint64")
 
     def __init__(self):
         super().__init__()
@@ -78,6 +80,34 @@ class BackendAPI(QObject):
     def source_mode(self):
         return self.camera.source_mode
 
+    @property
+    def input_file_path(self) -> Optional[str]:
+        return self.camera.file_path
+
+    def current_playback_config(self) -> PlaybackConfig:
+        """Return the applied configuration, including after a failed transition."""
+        return self.camera.current_config()
+
+    @property
+    def inference_state(self) -> str:
+        return self.inference.state
+
+    @property
+    def inference_last_error(self) -> Optional[str]:
+        return self.inference.last_error
+
+    @property
+    def inference_runtime_kind(self) -> str:
+        return self.inference.runtime_kind
+
+    @property
+    def inference_runtime_display_name(self) -> str:
+        return self.inference.runtime_display_name
+
+    @property
+    def active_model_path(self) -> Optional[str]:
+        return self.inference.active_model_path
+
     def set_input_file(self, file_path, config=None, restart_if_running=False):
         network_thread = self._invalidate_network_for_camera_transition()
         restarted = self._run_camera_transition(
@@ -125,6 +155,13 @@ class BackendAPI(QObject):
             lambda: self.camera.seek(seek_fraction),
         )
 
+    def resume_playback_at(self, seek_fraction):
+        """Resume a seek after the UI has completed its asynchronous stop."""
+        if self.camera.thread is not None:
+            raise RuntimeError("Previous camera thread must exit before resuming playback")
+        network_thread = self._invalidate_network_for_camera_transition()
+        self._run_camera_transition(network_thread, lambda: self.camera.seek(seek_fraction))
+
     def update_playback_config(self, config):
         network_thread = self._invalidate_network_for_camera_transition()
         restarted = self._run_camera_transition(
@@ -147,12 +184,30 @@ class BackendAPI(QObject):
         )
         return restarted
 
-    def stop_camera(self):
+    def stop_camera(self, preserve_error=False):
         network_thread = self._invalidate_network_for_camera_transition()
         try:
+            if preserve_error:
+                return self.camera.stop(emit_finished=False, preserve_error=True)
             return self.camera.stop(emit_finished=False)
         finally:
             self._resume_network_thread(network_thread)
+
+    def stop_camera_async(self, completed, preserve_error=False):
+        network_thread = self._invalidate_network_for_camera_transition()
+
+        def stopped(error):
+            try:
+                self._resume_network_thread(network_thread)
+            except Exception as exc:
+                error = error or exc
+            completed(error)
+
+        try:
+            self.camera.stop_async(stopped, preserve_error=preserve_error)
+        except Exception:
+            self._resume_network_thread(network_thread)
+            raise
 
     def set_prediction_mode(self, mode):
         mode_changed = self.prediction_mode != mode
@@ -169,34 +224,6 @@ class BackendAPI(QObject):
 
     def stop_recording(self):
         return self.camera.stop_recording()
-
-    def start_eventmamba(
-        self,
-        weights_path,
-        port=DEFAULT_INFERENCE_PORT,
-        host=DEFAULT_INFERENCE_HOST,
-    ):
-        """Compatibility wrapper; UI code should use the two split phases."""
-        self.start_eventmamba_backend(weights_path, port=port, host=host)
-        try:
-            return self.start_eventmamba_network(port=port, host=host)
-        except Exception:
-            self.stop_eventmamba_backend()
-            raise
-
-    def restart_eventmamba(
-        self,
-        port=DEFAULT_INFERENCE_PORT,
-        host=DEFAULT_INFERENCE_HOST,
-    ):
-        """Compatibility wrapper; UI code should use the three split phases."""
-        self.stop_eventmamba_network()
-        try:
-            self.restart_eventmamba_backend(port=port, host=host)
-            return self.start_eventmamba_network(port=port, host=host)
-        except Exception:
-            self.stop_eventmamba_backend()
-            raise
 
     def stop_eventmamba(self):
         errors = []
@@ -270,6 +297,19 @@ class BackendAPI(QObject):
         self._pending_camera_network_thread = None
         return result
 
+    def stop_eventmamba_network_async(self, completed):
+        self.camera.set_analysis_enabled(False)
+        thread = self.inference.network_thread
+        if thread is not None:
+            thread.invalidate_generation()
+
+        def stopped(error):
+            if error is None:
+                self._pending_camera_network_thread = None
+            completed(error)
+
+        self.inference.stop_network_async(stopped)
+
     def stop_eventmamba_backend(self):
         self.camera.set_analysis_enabled(False)
         return self.inference.stop_backend()
@@ -278,12 +318,15 @@ class BackendAPI(QObject):
         self,
         port=DEFAULT_INFERENCE_PORT,
         host=DEFAULT_INFERENCE_HOST,
+        *,
+        weights_path=None,
     ):
         self.camera.set_analysis_enabled(False)
         return self.inference.restart_backend(
             self.prediction_mode,
             port=port,
             host=host,
+            weights_path=weights_path,
         )
 
     def cancel_eventmamba_start(self):
@@ -301,15 +344,6 @@ class BackendAPI(QObject):
             height,
             network_thread,
         )
-
-    def _replace_camera_queue_payload(self, payload):
-        return self._session_coordinator.replace_queue_payload(payload)
-
-    def _active_network_thread(self):
-        return self._session_coordinator.active_network_thread()
-
-    def _network_thread_is_usable(self, thread):
-        return self._session_coordinator.network_thread_is_usable(thread)
 
     def _handle_network_result(self, result, timestamp, generation):
         """Forward only results belonging to the current UI-visible generation."""

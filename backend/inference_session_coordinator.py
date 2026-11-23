@@ -3,7 +3,7 @@
 import logging
 import queue
 
-from backend.inference_lifecycle import STATE_RUNNING
+from backend.lifecycle import STATE_RUNNING
 from backend.model_contract import is_supported_model_mode
 
 

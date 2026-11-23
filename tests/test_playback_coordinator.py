@@ -1,8 +1,17 @@
 import queue
+import threading
+from types import SimpleNamespace
+
+import pytest
 
 from backend.event_source import SourceMetadata
 from backend.playback_config import PlaybackConfig, PlaybackConfigController
 from backend.playback_coordinator import PlaybackCoordinator
+from backend.renderer_factory import MetavisionFrameRenderer
+from backend.event_frame_renderer import EventFrameRenderer
+from backend.noise_filter import NoiseFilterPipeline
+from app.controller import AppController
+from app.settings import AppSettings
 
 
 class FakeRenderer:
@@ -278,3 +287,132 @@ def test_analysis_gate_discards_queued_data_and_rejects_inflight_after_reenable(
         current_generation,
     )
     assert target_queue.get_nowait()["timestamp"] == 3
+
+
+@pytest.mark.parametrize("stage", ["display", "roi_reset", "noise_constructor", "noise_output"])
+def test_combined_update_restores_actual_components_on_each_failure_then_retries(monkeypatch, stage):
+    factories = []
+    fail_enabled = [True]
+    def factory(width, height, fps, palette, callback):
+        factories.append((fps, palette))
+        should_fail = (stage == "display" and len(factories) == 2) or (stage == "roi_reset" and len(factories) == 3)
+        if fail_enabled[0] and should_fail:
+            fail_enabled[0] = False
+            raise RuntimeError("renderer creation failed")
+        return SimpleNamespace(process_events=lambda events: None)
+    renderer = MetavisionFrameRenderer(320, 240, 30, "Dark", None, factory)
+    coordinator = PlaybackCoordinator()
+    coordinator.renderer = renderer
+    monkeypatch.setattr("backend.noise_filter._METAVISION_CV_IMPORT_ERROR", None)
+    coordinator.noise_filter.initialize(320, 240)
+    def noise_factory(width, height):
+        if fail_enabled[0] and stage == "noise_constructor":
+            fail_enabled[0] = False
+            raise RuntimeError("noise creation failed")
+        def output():
+            if fail_enabled[0] and stage == "noise_output":
+                fail_enabled[0] = False
+                raise RuntimeError("output creation failed")
+            return object()
+        return SimpleNamespace(get_empty_output_buffer=output)
+    monkeypatch.setattr(coordinator.noise_filter, "_create_algorithm", noise_factory)
+    backend = SimpleNamespace(set_prediction_mode=lambda mode: None, update_playback_config=coordinator.update_config,
+        current_playback_config=coordinator.config_controller.get)
+    controller = AppController(AppSettings(), backend)
+    old_renderer = renderer.snapshot_state()
+    old_noise = coordinator.noise_filter.snapshot_state()
+    generation = coordinator.roi_snapshot()[0]
+    controller.sync_capture_settings("Light", 60)
+    with pytest.raises(RuntimeError, match="creation failed"):
+        controller.apply_settings((10, 20, 100, 80), "center", "trail", 20000)
+    assert renderer.snapshot_state() == old_renderer
+    assert coordinator.noise_filter.snapshot_state() == old_noise
+    assert controller.settings.playback_config == coordinator.config_controller.get() == PlaybackConfig()
+    assert coordinator.roi_snapshot()[0] == generation
+    controller.sync_capture_settings("Light", 60)
+    assert controller.apply_settings((10, 20, 100, 80), "center", "trail", 20000)
+    assert (renderer.palette_type, renderer.fps) == ("Light", 60)
+    assert coordinator.noise_filter.enabled
+    assert coordinator.config_controller.get() == controller.settings.playback_config
+    assert coordinator.roi_snapshot()[0] == generation + 1
+
+
+def test_aedat_renderer_colors_are_restored_when_noise_update_fails(monkeypatch):
+    renderer = EventFrameRenderer(320, 240, "Dark")
+    previous = renderer.snapshot_state()
+    coordinator = PlaybackCoordinator()
+    coordinator.renderer = renderer
+    monkeypatch.setattr("backend.noise_filter._METAVISION_CV_IMPORT_ERROR", None)
+    coordinator.noise_filter.initialize(320, 240)
+    def fail(width, height):
+        raise RuntimeError("SDK unavailable")
+    monkeypatch.setattr(coordinator.noise_filter, "_create_algorithm", fail)
+    with pytest.raises(RuntimeError, match="SDK unavailable"):
+        coordinator.update_config(PlaybackConfig(palette="Light", noise_filter_type="trail"))
+    assert renderer.palette_type == "Dark"
+    assert renderer.background is previous[1]
+    assert renderer.positive is previous[2]
+    assert renderer.negative is previous[3]
+
+
+def test_same_settings_submission_retries_filter_that_failed_on_startup(monkeypatch):
+    config = PlaybackConfig(noise_filter_type="trail", noise_filter_threshold_us=20000)
+    coordinator = PlaybackCoordinator(config_controller=PlaybackConfigController(config))
+    monkeypatch.setattr("backend.noise_filter._METAVISION_CV_IMPORT_ERROR", None)
+    attempts = []
+    def construct(width, height):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise RuntimeError("startup allocation failed")
+        return SimpleNamespace(get_empty_output_buffer=lambda: object())
+    monkeypatch.setattr(coordinator.noise_filter, "_create_algorithm", construct)
+    coordinator.noise_filter.initialize(320, 240)
+    assert coordinator.noise_filter.needs_retry
+    backend = SimpleNamespace(set_prediction_mode=lambda mode: None, update_playback_config=coordinator.update_config)
+    controller = AppController(AppSettings(playback_config=config), backend)
+    assert not controller.apply_settings(None, "center", "trail", 20000)
+    assert coordinator.noise_filter.enabled
+    assert coordinator.noise_filter.last_error is None
+    assert len(attempts) == 2
+
+
+def test_failed_multi_step_update_does_not_expose_intermediate_generator():
+    entered, resume, observer_started, observed = (threading.Event() for _ in range(4))
+    calls = []
+    def factory(*args):
+        calls.append(True)
+        if len(calls) == 3:
+            entered.set()
+            assert resume.wait(2)
+            raise RuntimeError("reset failed")
+        return object()
+    renderer = MetavisionFrameRenderer(320, 240, 30, "Dark", None, factory)
+    coordinator = PlaybackCoordinator()
+    coordinator.renderer = renderer
+    previous = renderer.snapshot_state()
+    errors, seen = [], []
+    def update():
+        try:
+            coordinator.update_config(PlaybackConfig(palette="Light", roi=(10, 20, 30, 40)))
+        except Exception as exc:
+            errors.append(str(exc))
+    def observe():
+        observer_started.set()
+        seen.append(renderer.snapshot_state())
+        observed.set()
+    updater = threading.Thread(target=update)
+    observer = threading.Thread(target=observe)
+    updater.start()
+    try:
+        assert entered.wait(2)
+        observer.start()
+        assert observer_started.wait(2)
+        assert not observed.wait(.05)
+    finally:
+        resume.set()
+        updater.join(2)
+        if observer.ident is not None:
+            observer.join(2)
+    assert not updater.is_alive() and not observer.is_alive()
+    assert errors == ["reset failed"]
+    assert seen == [previous]

@@ -1,3 +1,5 @@
+import logging
+
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from backend.playback_coordinator import PlaybackCoordinator
@@ -13,7 +15,8 @@ class CameraThread(QThread):
     image_signal = pyqtSignal(object, "qint64")
     status_signal = pyqtSignal(str)
     finished_signal = pyqtSignal()
-    progress_signal = pyqtSignal(int, int)
+    error_signal = pyqtSignal(str)
+    progress_signal = pyqtSignal("qint64", "qint64")
     source_ready_signal = pyqtSignal(int, int)
 
     def __init__(
@@ -44,6 +47,9 @@ class CameraThread(QThread):
     def run(self):
         try:
             self.coordinator.run()
+        except Exception as exc:
+            logging.getLogger(__name__).exception("Camera playback failed")
+            self.error_signal.emit(str(exc) or type(exc).__name__)
         finally:
             self.finished_signal.emit()
 

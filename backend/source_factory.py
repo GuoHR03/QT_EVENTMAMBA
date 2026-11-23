@@ -89,28 +89,31 @@ def create_h5_source(input_path, fps, palette_type, frame_callback, seek_fractio
     import h5py
 
     h5_file = h5py.File(input_path, "r")
-    events_dataset = open_h5_events(h5_file)
-    dtype_names = h5_event_dtype_names(events_dataset)
-    width, height = h5_resolution(h5_file, events_dataset)
-    start_time_us, end_time_us = h5_event_time_range(events_dataset, dtype_names)
-    renderer = create_metavision_renderer(width, height, fps, palette_type, frame_callback)
-    metadata = SourceMetadata(
-        source_type=SOURCE_H5,
-        width=width,
-        height=height,
-        start_time_us=start_time_us,
-        end_time_us=end_time_us,
-        seekable=end_time_us > start_time_us,
-    )
-    source = H5Source(
-        source_file=h5_file,
-        events_dataset=events_dataset,
-        dtype_names=dtype_names,
-        renderer=renderer,
-        metadata=metadata,
-    )
-    source.seek(seek_fraction)
-    return source
+    renderer = None
+    try:
+        events_dataset = open_h5_events(h5_file)
+        dtype_names = h5_event_dtype_names(events_dataset)
+        width, height = h5_resolution(h5_file, events_dataset)
+        start_time_us, end_time_us = h5_event_time_range(events_dataset, dtype_names)
+        renderer = create_metavision_renderer(width, height, fps, palette_type, frame_callback)
+        metadata = SourceMetadata(
+            source_type=SOURCE_H5, width=width, height=height,
+            start_time_us=start_time_us, end_time_us=end_time_us,
+            seekable=end_time_us > start_time_us,
+        )
+        source = H5Source(
+            source_file=h5_file, events_dataset=events_dataset,
+            dtype_names=dtype_names, renderer=renderer, metadata=metadata,
+        )
+        source.seek(seek_fraction)
+        return source
+    except Exception:
+        try:
+            if renderer is not None:
+                renderer.close()
+        finally:
+            h5_file.close()
+        raise
 
 
 def create_metavision_source(

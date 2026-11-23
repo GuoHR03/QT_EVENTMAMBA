@@ -1,4 +1,5 @@
 import os
+import json
 from dataclasses import dataclass
 from typing import Optional
 
@@ -33,7 +34,13 @@ def validate_model_asset(mode, weights_path, exists=os.path.exists):
         raise FileNotFoundError(f"权重文件不存在: {weights_path}")
 
     matrix_path = None
-    if spec.requires_matrix:
+    requires_matrix = spec.requires_matrix
+    args_path = os.path.join(os.path.dirname(weights_path), "args.json")
+    if spec.mode == MODE_ELLIPSE and os.path.isfile(args_path):
+        with open(args_path, encoding="utf-8") as handle:
+            training_args = json.load(handle)
+        requires_matrix = bool(training_args.get("encoding"))
+    if requires_matrix:
         matrix_path = matrix_path_for_weights(weights_path)
         if not exists(matrix_path):
             raise FileNotFoundError(f"椭圆模式缺少 matrix_A.pt，请将其放在权重同目录下: {matrix_path}")

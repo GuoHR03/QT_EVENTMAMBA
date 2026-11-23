@@ -1,0 +1,62 @@
+{
+  "pointnet_direct": {
+    "strict_weights": true,
+    "unmodified_pytorch_fps_match": true,
+    "onnx_max_abs_error": 6.4373016357421875e-06,
+    "frames": 3,
+    "output_shape": [
+      1,
+      5
+    ]
+  },
+  "pointnet_vsa": {
+    "strict_weights": true,
+    "unmodified_pytorch_fps_match": true,
+    "onnx_max_abs_error": 1.862645149230957e-06,
+    "frames": 3,
+    "output_shape": [
+      1,
+      1024
+    ]
+  },
+  "pointnet2_ball_vsa": {
+    "strict_weights": true,
+    "unmodified_pytorch_fps_match": true,
+    "onnx_max_abs_error": 1.4901161193847656e-06,
+    "frames": 3,
+    "output_shape": [
+      1,
+      1024
+    ]
+  },
+  "pointnet2_knn_direct": {
+    "strict_weights": true,
+    "unmodified_pytorch_fps_match": true,
+    "onnx_max_abs_error": 1.430511474609375e-06,
+    "frames": 3,
+    "output_shape": [
+      1,
+      5
+    ]
+  },
+  "pointnet2_knn_complete": {
+    "strict_weights": true,
+    "unmodified_pytorch_fps_match": true,
+    "onnx_max_abs_error": 6.817281246185303e-07,
+    "frames": 3,
+    "output_shape": [
+      1,
+      1024
+    ]
+  },
+  "pointnet2_fused_vsa": {
+    "strict_weights": true,
+    "unmodified_pytorch_fps_match": true,
+    "onnx_max_abs_error": 8.404254913330078e-06,
+    "frames": 3,
+    "output_shape": [
+      1,
+      1024
+    ]
+  }
+}

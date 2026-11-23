@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from PyQt6.QtCore import QPointF
 from PyQt6.QtGui import QColor, QPainter, QPen
 
+from backend.ellipse_geometry import transform_ellipse_axes as _transform_ellipse_axes
 from backend.event_processing import normalize_roi
 
 
@@ -54,6 +55,10 @@ def select_prediction_for_frame(prediction_buffer, frame_timestamp, interval_ms,
     frame_end_time = frame_timestamp
     frame_start_time = frame_end_time - int(interval_ms * 1000)
 
+    for ts_key in list(prediction_buffer.keys()):
+        if ts_key < frame_end_time - max_age_us:
+            del prediction_buffer[ts_key]
+
     matched = None
     for ts_key in sorted(prediction_buffer.keys()):
         if frame_start_time <= ts_key <= frame_end_time:
@@ -61,10 +66,6 @@ def select_prediction_for_frame(prediction_buffer, frame_timestamp, interval_ms,
             break
         if ts_key <= frame_end_time:
             matched = prediction_buffer[ts_key]
-
-    for ts_key in list(prediction_buffer.keys()):
-        if ts_key < frame_end_time - max_age_us:
-            del prediction_buffer[ts_key]
 
     return matched
 
@@ -86,10 +87,17 @@ def draw_prediction(q_img, sample, width, height, current_roi):
     if sample.prediction_mode == "ellipse" and len(sample.values) >= 5:
         _, _, major, minor, angle = sample.values[:5]
         scale_width, scale_height = _ellipse_scale(width, height, sample, frame_roi)
+        major, minor, angle = _transform_ellipse_axes(
+            major,
+            minor,
+            angle,
+            scale_width,
+            scale_height,
+        )
         painter.save()
         painter.translate(px, py)
         painter.rotate(math.degrees(angle))
-        painter.drawEllipse(QPointF(0, 0), major * scale_width, minor * scale_height)
+        painter.drawEllipse(QPointF(0, 0), major, minor)
         painter.restore()
     else:
         painter.drawEllipse(px - 8, py - 8, 16, 16)
@@ -155,7 +163,11 @@ def _build_sample(
         return None
 
     x, y = values[0], values[1]
-    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+    expected_size = 5 if prediction_mode == "ellipse" else 2
+    if prediction_mode not in ("center", "ellipse") or len(values) != expected_size:
+        return None
+    if any(isinstance(value, bool) or not isinstance(value, (int, float))
+           or not math.isfinite(value) for value in values):
         return None
 
     if len(values) >= 5 and prediction_mode == "ellipse":

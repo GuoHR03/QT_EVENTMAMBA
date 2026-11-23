@@ -15,25 +15,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from tools.onnx_cuda_runtime import preload_cuda_dlls
+from backend.windows_onnx_runtime import prepare_windows_cuda_runtime
+from backend.pointnet_sampling import farthest_point_indices as _fps_indices
 
 
 LEGACY_INPUT_NAMES = {"events", "fps0", "fps1", "fps2"}
 NATIVE_FPS_INPUT_NAMES = {"events", "fps_starts"}
-
-
-def _fps_indices(points, count, start):
-    """Exact NumPy oracle for the production farthest-point sampler."""
-    points = np.asarray(points, dtype=np.float32)
-    centroids = np.zeros(count, dtype=np.int64)
-    distance = np.full(len(points), np.float32(1e10), dtype=np.float32)
-    farthest = int(start)
-    for index in range(count):
-        centroids[index] = farthest
-        delta = points - points[farthest]
-        distance = np.minimum(distance, np.sum(delta * delta, axis=1))
-        farthest = int(np.argmax(distance))
-    return centroids
 
 
 def _legacy_fps_inputs(events, starts):
@@ -90,7 +77,7 @@ def main():
     if args.provider not in available:
         raise RuntimeError(f"Requested {args.provider}; available: {available}")
     if args.provider == "CUDAExecutionProvider":
-        preload_cuda_dlls()
+        prepare_windows_cuda_runtime()
 
     session_options = ort.SessionOptions()
     session_options.log_severity_level = 3

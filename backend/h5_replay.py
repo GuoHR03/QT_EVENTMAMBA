@@ -2,7 +2,7 @@ import numpy as np
 
 from backend.event_processing import EVENT_CD_DTYPE
 from backend.h5_source import _first_existing, _h5_event_time_at
-from backend.replay_clock import ReplayClock, frame_interval_us
+from backend.event_replay import run_event_replay_loop
 
 
 def run_h5_replay_loop(
@@ -20,60 +20,49 @@ def run_h5_replay_loop(
     progress_callback=None,
     wait_for_stop=None,
     step=5000,
+    event_pipeline=None,
 ):
-    total_events = len(events_dataset)
     time_key, pol_key = select_h5_event_fields(dtype_names)
     current_idx = h5_find_start_index_for_time(events_dataset, time_key, start_time_us)
-    frame_interval = _active_frame_interval_us(fps, fps_getter)
-    clock = None
+    pipeline = event_pipeline if event_pipeline is not None else _FrameCallbackPipeline(handle_frame_events)
+    run_event_replay_loop(
+        _event_batches(events_dataset, current_idx, max(1, int(step)), time_key, pol_key, is_running),
+        pipeline, fps, is_running,
+        replay_factor=replay_factor, replay_factor_getter=replay_factor_getter,
+        fps_getter=fps_getter, start_time_us=start_time_us,
+        progress_callback=progress_callback, wait_for_stop=wait_for_stop,
+        sleep=sleep, now=now,
+    )
 
-    while is_running() and current_idx < total_events:
-        events_for_this_frame = []
 
-        while is_running() and current_idx < total_events:
-            end_idx = min(current_idx + step, total_events)
-            raw_events = events_dataset[current_idx:end_idx]
-            events = h5_events_to_event_cd(raw_events, time_key, pol_key)
-            if len(events) == 0:
-                current_idx = end_idx
-                continue
+def _event_batches(dataset, current_idx, step, time_key, pol_key, is_running):
+    total = len(dataset)
+    while is_running() and current_idx < total:
+        end_idx = min(current_idx + step, total)
+        events = h5_events_to_event_cd(dataset[current_idx:end_idx], time_key, pol_key)
+        current_idx = end_idx
+        yield events
 
-            if clock is None:
-                active_replay_factor = replay_factor_getter() if replay_factor_getter is not None else replay_factor
-                clock = ReplayClock.start(events["t"][0], frame_interval, now(), active_replay_factor)
-            else:
-                current_frame_start = clock.next_frame_time - clock.frame_interval_us
-                clock.reschedule_next_frame(_active_frame_interval_us(fps, fps_getter), current_frame_start)
 
-            frame_part, _, reached_frame_boundary = split_events_for_frame(events, clock.next_frame_time)
-            if reached_frame_boundary:
-                events_for_this_frame.append(frame_part)
-                current_idx = current_idx + len(frame_part)
-                break
+class _FrameCallbackPipeline:
+    """Preserve the plain frame callback API for standalone replay callers."""
 
-            events_for_this_frame.append(frame_part)
-            current_idx = end_idx
+    inference_slicer = None
 
-        if not is_running() or not events_for_this_frame:
-            break
+    def __init__(self, callback):
+        self.callback = callback
 
-        frame_events = np.concatenate(events_for_this_frame)
-        if len(frame_events) > 0:
-            handle_frame_events(frame_events)
-            if progress_callback is not None:
-                progress_callback(int(frame_events["t"][-1]))
+    def current_roi_snapshot(self):
+        return None, None
 
-        current_frame_boundary = clock.next_frame_time
-        clock.reschedule_next_frame(_active_frame_interval_us(fps, fps_getter), current_frame_boundary)
-        clock.sleep_until(
-            clock.next_frame_time,
-            sleep,
-            now,
-            reset_sensor_time=current_frame_boundary,
-            replay_factor_getter=replay_factor_getter,
-            factor_reset_sensor_time=current_frame_boundary,
-            wait_for_stop=wait_for_stop,
-        )
+    def is_roi_current(self, roi):
+        return True
+
+    def process_events(self, events, **kwargs):
+        return events
+
+    def render_events(self, events):
+        self.callback(events)
 
 
 def select_h5_event_fields(dtype_names):
@@ -140,7 +129,3 @@ def split_events_for_frame(events, next_frame_target_time):
 
     split_idx = int(over_time_indices[0])
     return events[:split_idx], events[split_idx:], True
-
-
-def _active_frame_interval_us(fps, fps_getter=None):
-    return frame_interval_us(fps_getter() if fps_getter is not None else fps)

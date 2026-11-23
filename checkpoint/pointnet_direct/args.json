@@ -1,0 +1,36 @@
+{
+  "gpu": "0",
+  "use_cpu": false,
+  "train_h5_path": "/home/disks/sdb/guohaoran/EventMamba/data/ini30v2/train.h5",
+  "test_h5_path": "/home/disks/sdb/guohaoran/EventMamba/data/ini30v2/test.h5",
+  "save_path": "/home/disks/sdb/guohaoran/Pointnet-eye/checkpoint/pointnet_direct",
+  "tensorboard_path": "/home/disks/sdb/guohaoran/Pointnet-eye/tensorboard_log/pointnet_direct",
+  "batch_size": 96,
+  "epoch": 450,
+  "num_point": 1024,
+  "candidate_pool_size": 4096,
+  "sampling_seed": 2026,
+  "pool_seed": 12026,
+  "num_workers": 0,
+  "sensor_width": 512,
+  "sensor_height": 512,
+  "spatial_factor": 0.125,
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "grad_clip": 0.05,
+  "transform_weight": 0.001,
+  "model": "PointNetDirectBaseline",
+  "target": "ellipse_parameters",
+  "angle_loss": "SmoothL1 on cos(2*angle) and sin(2*angle)",
+  "head_dropout": 0.5,
+  "optimizer": "AdamW",
+  "scheduler": {
+    "name": "MultiStepLR",
+    "milestones": [
+      100,
+      300
+    ],
+    "gamma": 0.1
+  },
+  "dataset_time_scale": 0.1
+}

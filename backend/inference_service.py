@@ -2,26 +2,20 @@ import secrets
 import sys
 import threading
 
-from backend.backend_healthcheck import (
-    StartupCancelledError,
-    wait_for_backend_ready_with_log,
-)
+from backend.backend_healthcheck import StartupCancelledError
+from backend.backend_startup import BackendStartup
 from backend.inference_backend_runtime import (
     InferenceRuntimeSettings,
     build_windows_launch,
     build_wsl_launch,
-    finite_positive_timeout,
-    resolve_runtime_path,
 )
-from backend.inference_lifecycle import (
-    LIFECYCLE_STATES,
+from backend.lifecycle import (
     STATE_ERROR,
     STATE_RUNNING,
     STATE_STARTING,
     STATE_STOPPED,
     STATE_STOPPING,
     LifecycleStateMachine,
-    validate_lifecycle_state,
 )
 from backend.inference_runtime import default_backend_log_path, runtime_root_dir, to_wsl_path
 from backend.inference_transport import create_network_thread, stop_network_thread
@@ -37,16 +31,18 @@ class InferenceService:
     def __init__(
         self,
         frame_queue,
-        prediction_signal=None,
         state_callback=None,
         prediction_callback=None,
+        *,
+        runtime_settings=None,
+        backend_process=None,
+        backend_startup=None,
     ):
         self.frame_queue = frame_queue
-        self.prediction_signal = prediction_signal
         self.prediction_callback = prediction_callback
         self.network_thread = None
+        self._network_join = None
         self._state_lock = threading.RLock()
-        self._state_callback = state_callback
         self._lifecycle = LifecycleStateMachine(
             callback=state_callback,
             lock=self._state_lock,
@@ -60,7 +56,7 @@ class InferenceService:
         self.weights_path = None
         self.prediction_mode = "center"
         self.active_model_path = None
-        runtime = InferenceRuntimeSettings.from_environment()
+        runtime = runtime_settings or InferenceRuntimeSettings.from_environment()
         self.runtime_settings = runtime
         self.runtime_kind = runtime.kind
         self.wsl_distro = runtime.wsl_distro
@@ -73,35 +69,20 @@ class InferenceService:
         self.selective_scan_dll = runtime.selective_scan_dll
         self.ready_timeout_s = runtime.ready_timeout_s
         self.log_path = self._default_backend_log_path()
-        self.backend_process = runtime.create_process(self.log_path)
+        self.backend_process = backend_process if backend_process is not None else runtime.create_process(self.log_path)
+        self.backend_startup = backend_startup if backend_startup is not None else BackendStartup()
 
     @property
     def runtime_display_name(self):
-        runtime = getattr(self, "runtime_settings", None)
-        if runtime is not None and runtime.kind == self.runtime_kind:
-            return runtime.display_name
-        return "Windows ONNX CUDA" if self.runtime_kind == "windows" else "WSL"
+        return self.runtime_settings.display_name
 
     @property
     def state(self):
-        lifecycle = getattr(self, "_lifecycle", None)
-        if lifecycle is not None:
-            return lifecycle.state
-        with self._state_lock:
-            return self._state
+        return self._lifecycle.state
 
     @property
     def last_error(self):
-        lifecycle = getattr(self, "_lifecycle", None)
-        if lifecycle is not None:
-            return lifecycle.last_error
-        return getattr(self, "_legacy_last_error", None)
-
-    @last_error.setter
-    def last_error(self, value):
-        # Compatibility for lightweight tests and embedders constructing the
-        # service with __new__ instead of __init__.
-        self._legacy_last_error = value
+        return self._lifecycle.last_error
 
     def is_running(self):
         with self._state_lock:
@@ -185,9 +166,9 @@ class InferenceService:
                 self._set_state(STATE_ERROR, "Inference backend is not ready")
                 raise RuntimeError("Inference backend is not ready")
 
-            prediction_callback = getattr(self, "prediction_callback", None)
+            prediction_callback = self.prediction_callback
             if prediction_callback is None:
-                prediction_callback = self._forward_legacy_prediction
+                raise RuntimeError("prediction_callback is required before starting the network")
             thread = create_network_thread(
                 self.frame_queue,
                 host,
@@ -239,10 +220,41 @@ class InferenceService:
                 self._set_state(STATE_STOPPED)
             return True
 
-    def _forward_legacy_prediction(self, result, timestamp, _generation):
-        """Compatibility adapter for non-UI callers using the old signal API."""
-        if self.prediction_signal is not None:
-            self.prediction_signal.emit(result, timestamp)
+    def stop_network_async(self, completed):
+        """Stop the UI-owned transport without entering a nested event loop."""
+        from PyQt6.QtCore import QTimer
+        from backend.qt_thread_join import AsyncThreadJoin
+        if getattr(self, "_network_join", None) is not None:
+            raise RuntimeError("Network stop is still in progress")
+        self._startup_cancelled.set()
+        thread = self.network_thread
+        if thread is None:
+            QTimer.singleShot(0, lambda: completed(None))
+            return
+        self._set_state(STATE_STOPPING)
+        thread.stop()
+        thread.requestInterruption()
+
+        def joined(success):
+            self._network_join = None
+            error = None
+            try:
+                if not success:
+                    raise RuntimeError("Inference network thread did not stop cooperatively; live handle retained")
+                thread.deleteLater()
+                with self._state_lock:
+                    self.network_thread = None
+                if not self.backend_process.is_running():
+                    self._backend_ready = False
+                    self._clear_start_cancellation()
+                    self._set_state(STATE_STOPPED)
+            except Exception as exc:
+                error = exc
+                self._set_state(STATE_ERROR, str(exc))
+            completed(error)
+
+        self._network_join = AsyncThreadJoin(
+            thread, getattr(thread, "cooperative_stop_timeout_ms", 2500), joined)
 
     def stop_backend(self):
         """Stop the backend process without touching NetworkThread."""
@@ -271,12 +283,19 @@ class InferenceService:
         prediction_mode=None,
         port=DEFAULT_INFERENCE_PORT,
         host=DEFAULT_INFERENCE_HOST,
+        *,
+        weights_path=None,
     ):
-        """Restart only the backend; NetworkThread must already be stopped."""
-        if not self.weights_path:
+        """Restart the selected model, or reuse the last path for legacy callers.
+
+        NetworkThread must already be stopped on the UI thread. The selection
+        is explicit so a mode change cannot reuse an incompatible active model.
+        """
+        selected_path = self.weights_path if weights_path is None else weights_path
+        if not selected_path:
             return None
         mode = prediction_mode or self.prediction_mode
-        port = self._validate_start_request(self.weights_path, mode, port)
+        port = self._validate_start_request(selected_path, mode, port)
         with self._backend_operation_lock:
             with self._state_lock:
                 if self.network_thread is not None:
@@ -289,7 +308,7 @@ class InferenceService:
                 self._raise_if_start_cancelled()
                 self._set_state(STATE_STARTING)
                 identity = self._start_backend_locked(
-                    self.weights_path,
+                    selected_path,
                     mode,
                     port,
                     host,
@@ -302,28 +321,6 @@ class InferenceService:
                 self._abort_backend_operation_locked(exc)
             finally:
                 self._end_backend_operation()
-
-    def start(self, weights_path, prediction_mode, port=DEFAULT_INFERENCE_PORT, host=DEFAULT_INFERENCE_HOST):
-        """Compatibility wrapper for callers that run all phases on one thread."""
-        if not weights_path:
-            raise ValueError("weights_path is required")
-        if self.is_running():
-            return
-        with self._state_lock:
-            has_network = self.network_thread is not None
-        if has_network or self.backend_process.process is not None:
-            self.stop()
-        try:
-            self.start_backend(weights_path, prediction_mode, port=port, host=host)
-            self.start_network(host=host, port=port)
-        except Exception as exc:
-            try:
-                self.stop()
-            except Exception as stop_exc:
-                message = f"{exc}; cleanup failed: {stop_exc}"
-                self._set_state(STATE_ERROR, message)
-                raise RuntimeError(message) from exc
-            raise
 
     def cancel_start(self, force=False):
         with self._state_lock:
@@ -341,41 +338,6 @@ class InferenceService:
             self._cancel_latched = True
             self._startup_cancelled.set()
             return True
-
-    def restart(self, prediction_mode=None, port=DEFAULT_INFERENCE_PORT, host=DEFAULT_INFERENCE_HOST):
-        """Compatibility wrapper for callers that run all phases on one thread."""
-        if not self.weights_path:
-            return
-        self.stop_network()
-        try:
-            self.restart_backend(prediction_mode, port=port, host=host)
-            self.start_network(host=host, port=port)
-        except Exception as exc:
-            try:
-                self.stop()
-            except Exception as stop_exc:
-                message = f"{exc}; cleanup failed: {stop_exc}"
-                self._set_state(STATE_ERROR, message)
-                raise RuntimeError(message) from exc
-            raise
-
-    def stop(self):
-        """Compatibility wrapper for callers that run all phases on one thread."""
-        self._startup_cancelled.set()
-        errors = []
-        try:
-            self.stop_network()
-        except Exception as exc:
-            errors.append(exc)
-        try:
-            self.stop_backend()
-        except Exception as exc:
-            errors.append(exc)
-        if errors:
-            message = "; ".join(str(error) for error in errors)
-            self._set_state(STATE_ERROR, message)
-            raise RuntimeError(f"Failed to stop inference service: {message}")
-        return True
 
     def _validate_start_request(self, weights_path, prediction_mode, port):
         if not weights_path:
@@ -449,35 +411,13 @@ class InferenceService:
             cmd = launch.command
             self.active_model_path = launch.active_model_path
 
-        process = self.backend_process.start(
-            cmd,
-            project_dir,
-            instance_nonce=instance_nonce,
+        return self.backend_startup.start(
+            self.backend_process, cmd, project_dir,
+            runtime_kind=self.runtime_kind,
+            host=host, port=port, timeout_s=self.ready_timeout_s,
+            log_path=self.log_path, instance_nonce=instance_nonce,
+            cancel_event=self._startup_cancelled,
         )
-        expected_pid = _expected_ready_pid(process, self.runtime_kind)
-        try:
-            identity = wait_for_backend_ready_with_log(
-                host=host,
-                port=port,
-                timeout_s=self.ready_timeout_s,
-                backend_process=self.backend_process.process,
-                log_path=self.log_path,
-                expected_nonce=instance_nonce,
-                expected_pid=expected_pid,
-                cancel_event=self._startup_cancelled,
-            )
-        except StartupCancelledError as exc:
-            # A WSL READY reply carries the remote Python PID needed for an
-            # exact cleanup.  Preserve it even when cancellation wins.
-            if exc.identity is not None:
-                self.backend_process.record_backend_identity(exc.identity)
-            raise
-
-        self.backend_process.record_backend_identity(identity)
-        self._raise_if_start_cancelled()
-        if not self.backend_process.is_running():
-            raise RuntimeError("Inference backend exited after reporting READY")
-        return identity
 
     def _stop_backend_locked(self):
         with self._state_lock:
@@ -486,6 +426,8 @@ class InferenceService:
         self._instance_nonce = None
 
     def _stop_network_locked(self):
+        if getattr(self, "_network_join", None) is not None:
+            raise RuntimeError("Network stop is still in progress")
         with self._state_lock:
             thread = self.network_thread
         if thread is None:
@@ -518,31 +460,13 @@ class InferenceService:
         raise error
 
     def _commit_network_running(self):
-        lifecycle = getattr(self, "_lifecycle", None)
-        if lifecycle is not None:
-            committed = lifecycle.transition_if(
-                STATE_RUNNING,
-                lambda: not self._startup_cancelled.is_set(),
-                on_transition=self._clear_start_cancellation,
-            )
-            if not committed:
-                raise StartupCancelledError()
-            return
-
-        callback = None
-        with self._state_lock:
-            if self._startup_cancelled.is_set():
-                raise StartupCancelledError()
-            self._startup_cancelled.clear()
-            self._cancel_latched = False
-            self._state = STATE_RUNNING
-            self.last_error = None
-            callback = self._state_callback
-        if callback is not None:
-            try:
-                callback(STATE_RUNNING, None)
-            except Exception:
-                pass
+        committed = self._lifecycle.transition_if(
+            STATE_RUNNING,
+            lambda: not self._startup_cancelled.is_set(),
+            on_transition=self._clear_start_cancellation,
+        )
+        if not committed:
+            raise StartupCancelledError()
 
     def _to_wsl_path(self, path):
         return to_wsl_path(path, self.wsl_distro)
@@ -573,56 +497,14 @@ class InferenceService:
         return launch.command
 
     def _set_state(self, state, error=None):
-        validate_lifecycle_state(state)
-        lifecycle = getattr(self, "_lifecycle", None)
-        if lifecycle is not None:
-            lifecycle.transition(state, error=error)
-            return
-        with self._state_lock:
-            self._state = state
-            self.last_error = str(error) if error else None
-            callback = self._state_callback
-            last_error = self.last_error
-        if callback is not None:
-            try:
-                callback(state, last_error)
-            except Exception:
-                # Lifecycle reporting must not break process cleanup.
-                pass
+        self._lifecycle.transition(state, error=error)
 
     @staticmethod
     def _is_frozen_ui():
         return bool(getattr(sys, "frozen", False))
-
-    @staticmethod
-    def _resolve_windows_path(path, project_dir):
-        return resolve_runtime_path(path, project_dir)
 
     def _runtime_root_dir(self):
         return runtime_root_dir(__file__)
 
     def _default_backend_log_path(self):
         return default_backend_log_path(self._runtime_root_dir())
-
-
-def _expected_ready_pid(process, runtime_kind, frozen=None):
-    """Return a stable PID only when the launched process is the server.
-
-    In source mode, ``Scripts/python.exe`` is a Windows virtual-environment
-    launcher. Its PID differs from the base Python process that owns the ZMQ
-    server, so readiness is bound by the per-launch random nonce instead.
-    A frozen backend executable owns the server directly and can also be
-    checked by PID.
-    """
-    if runtime_kind != "windows":
-        return None
-    if frozen is None:
-        frozen = bool(getattr(sys, "frozen", False))
-    if not frozen:
-        return None
-    return getattr(process, "pid", None)
-
-
-def _finite_positive_timeout(value, default):
-    """Compatibility export; new code uses the runtime settings helper."""
-    return finite_positive_timeout(value, default)

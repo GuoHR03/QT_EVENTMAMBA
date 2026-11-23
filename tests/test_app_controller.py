@@ -1,6 +1,8 @@
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app.controller import AppController
 from app.settings import AppSettings
 
@@ -19,6 +21,14 @@ class FakeBackend:
         self.cancel_start_calls = 0
         self.lifecycle_calls = []
         self.prediction_modes = []
+
+    @property
+    def inference_state(self):
+        return self.inference.state
+
+    @property
+    def inference_last_error(self):
+        return self.inference.last_error
 
     def is_camera_running(self):
         return self.running
@@ -63,8 +73,8 @@ class FakeBackend:
     def stop_eventmamba_backend(self):
         self.lifecycle_calls.append(("stop_backend",))
 
-    def restart_eventmamba_backend(self):
-        self.lifecycle_calls.append(("restart_backend",))
+    def restart_eventmamba_backend(self, *, weights_path=None):
+        self.lifecycle_calls.append(("restart_backend", weights_path))
         self.restart_calls += 1
 
     def cancel_eventmamba_start(self):
@@ -86,12 +96,41 @@ def _controller(backend=None):
 
 def test_controller_accepts_an_injected_backend():
     backend = FakeBackend()
-    settings = SimpleNamespace(playback_config="config")
+    settings = SimpleNamespace(playback_config="config", prediction_mode="ellipse")
 
     controller = AppController(settings, backend=backend)
 
     assert controller.backend is backend
     assert controller.settings is settings
+    assert backend.prediction_modes == ["ellipse"]
+
+
+def test_controller_queries_public_backend_state_without_service_objects():
+    backend = SimpleNamespace(
+        set_prediction_mode=lambda mode: None,
+        inference_state="running", inference_last_error=None,
+        inference_runtime_kind="windows", inference_runtime_display_name="Windows ONNX CUDA",
+        active_model_path="selected.onnx",
+    )
+    controller = AppController(AppSettings(), backend)
+
+    assert controller.inference_state == "running"
+    assert controller.inference_last_error is None
+    assert controller.inference_runtime_kind == "windows"
+    assert controller.inference_runtime_display_name == "Windows ONNX CUDA"
+    assert controller.active_model_path == "selected.onnx"
+
+
+def test_restored_ellipse_mode_is_used_for_first_model_load():
+    backend = FakeBackend()
+    settings = AppSettings(prediction_mode="ellipse")
+    controller = AppController(settings, backend=backend)
+
+    controller.set_weights_path("ellipse.onnx")
+    controller.load_model()
+
+    assert backend.prediction_modes == ["ellipse"]
+    assert backend.lifecycle_calls == [("start_backend", "ellipse.onnx")]
 
 
 def test_prediction_mode_applies_immediately_and_reports_changes():
@@ -102,7 +141,7 @@ def test_prediction_mode_applies_immediately_and_reports_changes():
     assert controller.apply_prediction_mode("ellipse") is True
     assert controller.apply_prediction_mode("ellipse") is False
     assert settings.prediction_mode == "ellipse"
-    assert backend.prediction_modes == ["ellipse", "ellipse"]
+    assert backend.prediction_modes == ["center", "ellipse", "ellipse"]
 
 
 def test_set_input_file_accepts_raw_and_propagates_restart_state():
@@ -197,9 +236,31 @@ def test_controller_exposes_split_inference_lifecycle_phases():
         ("start_backend", "model.onnx"),
         ("start_network",),
         ("stop_network",),
-        ("restart_backend",),
+        ("restart_backend", "model.onnx"),
         ("stop_backend",),
     ]
+
+
+@pytest.mark.parametrize("old_path,new_path,mode", [
+    ("center.onnx", "ellipse.onnx", "ellipse"),
+    ("ellipse.onnx", "center.onnx", "center"),
+    ("ellipse.onnx", "custom_ellipse.onnx", "ellipse"),
+])
+def test_restart_forwards_current_selection_through_api_and_service(old_path, new_path, mode):
+    from backend.api import BackendAPI
+
+    backend = BackendAPI()
+    controller = AppController(AppSettings(), backend=backend)
+    backend.inference.weights_path = old_path
+    launches = []
+    backend.inference._stop_backend_locked = lambda: None
+    backend.inference._start_backend_locked = lambda *args: launches.append(args)
+
+    controller.set_weights_path(new_path)
+    controller.apply_prediction_mode(mode)
+    controller.restart_model()
+
+    assert launches == [(new_path, mode, 5555, "127.0.0.1")]
 
 
 def test_controller_splits_ui_and_backend_close_resources():

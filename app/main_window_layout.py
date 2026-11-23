@@ -4,6 +4,7 @@ from PyQt6.QtCore import QSize, QTimer, Qt
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -216,7 +217,18 @@ class MainWindowLayoutMixin:
         self.control_panel_scroll_area.setVisible(False)
 
     def _build_logical_control_groups(self):
-        """Regroup existing controls by workflow without replacing their signals."""
+        """Assemble each workflow section while preserving existing controls."""
+        self._prepare_control_groups()
+        self._build_source_controls()
+        self._build_playback_controls()
+        self._build_recording_controls()
+        self._build_inference_controls()
+        self._build_processing_controls()
+        self._build_display_roi_controls()
+        self._build_input_playback_group()
+        self._build_display_roi_group()
+
+    def _prepare_control_groups(self):
         old_groups = (
             self.model_group_box,
             self.input_group_box,
@@ -260,13 +272,14 @@ class MainWindowLayoutMixin:
             QSizePolicy.Policy.Ignored,
             QSizePolicy.Policy.Fixed,
         )
-        # Long model filenames must not contribute their full size hint to the
-        # scroll area's content width. The visible text is elided by MainWindow.
+        # Wrap the full model name without widening the settings panel.
+        self.weight_path_label.setWordWrap(True)
         self.weight_path_label.setSizePolicy(
             QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Preferred,
         )
 
+    def _build_source_controls(self):
         self.source_group_box = QGroupBox(self.control_panel_widget)
         source_layout = QVBoxLayout(self.source_group_box)
         source_layout.setContentsMargins(12, 12, 12, 12)
@@ -278,6 +291,7 @@ class MainWindowLayoutMixin:
         source_layout.addLayout(source_mode_layout)
         source_layout.addWidget(self.input_file_label)
 
+    def _build_playback_controls(self):
         self.playback_group_box = QGroupBox(self.control_panel_widget)
         playback_layout = QGridLayout(self.playback_group_box)
         playback_layout.setContentsMargins(12, 12, 12, 12)
@@ -291,16 +305,29 @@ class MainWindowLayoutMixin:
         playback_layout.addWidget(self.ground_truth_button, 3, 0, 1, 2)
         playback_layout.setColumnStretch(1, 1)
 
+    def _build_recording_controls(self):
         self.recording_group_box = QGroupBox(self.control_panel_widget)
         recording_layout = QVBoxLayout(self.recording_group_box)
         recording_layout.setContentsMargins(12, 12, 12, 12)
         recording_layout.addWidget(self.record_button)
 
+    def _build_inference_controls(self):
         self.inference_group_box = QGroupBox(self.control_panel_widget)
         inference_layout = QVBoxLayout(self.inference_group_box)
         inference_layout.setContentsMargins(12, 12, 12, 12)
         inference_layout.setSpacing(8)
         inference_layout.addWidget(self.runtime_name_label)
+        self.execution_status_label = QLabel("执行设备：待确认", self.inference_group_box)
+        self.execution_status_label.setWordWrap(True)
+        self.execution_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        inference_layout.addWidget(self.execution_status_label)
+        self.deployed_model_combo = QComboBox(self.inference_group_box)
+        self.deployed_model_combo.setObjectName("deployed_model_combo")
+        self.deployed_model_combo.setMinimumWidth(0)
+        self.deployed_model_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.deployed_model_combo.addItem("选择已部署模型…", None)
+        self.deployed_model_combo.setToolTip("选择模型后，点击启动推理服务")
+        inference_layout.addWidget(self.deployed_model_combo)
         inference_layout.addWidget(self.weight_path_label)
         inference_layout.addWidget(self.select_weight_button)
         model_buttons = QGridLayout()
@@ -332,6 +359,7 @@ class MainWindowLayoutMixin:
             group_box.setProperty("uiRole", "controlSubsection")
             model_prediction_layout.addWidget(group_box)
 
+    def _build_processing_controls(self):
         self.processing_group_box = QGroupBox(self.control_panel_widget)
         processing_layout = QGridLayout(self.processing_group_box)
         processing_layout.setContentsMargins(12, 12, 12, 12)
@@ -345,6 +373,7 @@ class MainWindowLayoutMixin:
         processing_layout.addWidget(self.roi_settings_editor.noise_threshold_spin_box, 1, 1)
         processing_layout.setColumnStretch(1, 1)
 
+    def _build_display_roi_controls(self):
         self.display_group_box = QGroupBox(self.control_panel_widget)
         display_layout = QGridLayout(self.display_group_box)
         display_layout.setContentsMargins(12, 12, 12, 12)
@@ -370,6 +399,7 @@ class MainWindowLayoutMixin:
         roi_layout.addWidget(self.roi_settings_editor.select_roi_button, 5, 0, 1, 2)
         roi_layout.setColumnStretch(1, 1)
 
+    def _build_input_playback_group(self):
         self.input_playback_group_box = QGroupBox(self.control_panel_widget)
         input_playback_layout = QVBoxLayout(self.input_playback_group_box)
         input_playback_layout.setContentsMargins(10, 8, 10, 10)
@@ -382,6 +412,7 @@ class MainWindowLayoutMixin:
             group_box.setProperty("uiRole", "controlSubsection")
             input_playback_layout.addWidget(group_box)
 
+    def _build_display_roi_group(self):
         self.display_roi_group_box = QGroupBox(self.control_panel_widget)
         display_roi_layout = QVBoxLayout(self.display_roi_group_box)
         display_roi_layout.setContentsMargins(10, 8, 10, 10)

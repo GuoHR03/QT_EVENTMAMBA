@@ -30,44 +30,53 @@ class EventWindowSlicer:
     def __init__(self, interval_us):
         self.interval_us = max(1, int(interval_us))
         self.next_boundary_us = None
-        self.buffer = None
+        self._parts = []
+
+    @property
+    def buffer(self):
+        """Materialize unfinished events only for inspection, not on each batch."""
+        if not self._parts:
+            return None
+        if len(self._parts) == 1:
+            return self._parts[0]
+        return np.concatenate(self._parts)
 
     def reset(self):
         self.next_boundary_us = None
-        self.buffer = None
+        self._parts.clear()
 
-    def consume(self, events):
-        if events is None or len(events) == 0:
-            return []
+    def _finish_window(self, chunks):
+        if self._parts:
+            chunks.append(
+                self._parts[0] if len(self._parts) == 1 else np.concatenate(self._parts)
+            )
+            self._parts.clear()
 
-        events = np.ascontiguousarray(events)
-        if self.next_boundary_us is None:
-            self.next_boundary_us = int(events["t"][0]) + self.interval_us
-
-        if self.buffer is not None and len(self.buffer) > 0:
-            buffered = np.concatenate((self.buffer, events))
-        else:
-            buffered = events
-
+    def consume(self, events, completed_until_us=None):
         chunks = []
-        while len(buffered) > 0 and int(buffered["t"][-1]) >= self.next_boundary_us:
-            split_idx = int(np.searchsorted(buffered["t"], self.next_boundary_us, side="left"))
-            if split_idx == 0:
-                first_timestamp = int(buffered["t"][0])
-                skipped = max(
-                    1,
-                    ((first_timestamp - self.next_boundary_us) // self.interval_us) + 1,
-                )
-                self.next_boundary_us += skipped * self.interval_us
-                continue
+        if events is not None and len(events):
+            remaining = np.ascontiguousarray(events)
+            if self.next_boundary_us is None:
+                self.next_boundary_us = int(remaining["t"][0]) + self.interval_us
+            while len(remaining):
+                if int(remaining["t"][0]) >= self.next_boundary_us:
+                    self._finish_window(chunks)
+                    # Skip empty windows without iterating over timestamp gaps.
+                    skipped = (int(remaining["t"][0]) - self.next_boundary_us) // self.interval_us + 1
+                    self.next_boundary_us += skipped * self.interval_us
+                if int(remaining["t"][-1]) < self.next_boundary_us:
+                    self._parts.append(remaining)
+                    break
+                split_idx = int(np.searchsorted(remaining["t"], self.next_boundary_us, side="left"))
+                self._parts.append(remaining[:split_idx])
+                self._finish_window(chunks)
+                remaining = remaining[split_idx:]
+                self.next_boundary_us += self.interval_us
 
-            chunk = buffered[:split_idx]
-            if len(chunk) > 0:
-                chunks.append(np.ascontiguousarray(chunk))
-            buffered = buffered[split_idx:]
+        if (self._parts and completed_until_us is not None
+                and completed_until_us >= self.next_boundary_us):
+            self._finish_window(chunks)
             self.next_boundary_us += self.interval_us
-
-        self.buffer = np.ascontiguousarray(buffered) if len(buffered) > 0 else None
         return chunks
 
 
@@ -108,15 +117,13 @@ class EventPipeline:
         render=True,
         infer=True,
         roi_snapshot=_ROI_NOT_PROVIDED,
+        completed_until_us=None,
     ):
         if roi_snapshot is _ROI_NOT_PROVIDED:
             roi_generation, roi = self.current_roi_snapshot()
         else:
             roi_generation, roi = roi_snapshot
         processed = self.prepare_events(events, roi=roi)
-        if processed is None or len(processed) == 0:
-            return processed
-
         if render:
             self.render_events(processed)
         if infer:
@@ -124,6 +131,7 @@ class EventPipeline:
                 processed,
                 roi=roi,
                 roi_generation=roi_generation,
+                completed_until_us=completed_until_us,
             )
         return processed
 
@@ -144,8 +152,8 @@ class EventPipeline:
         self.renderer.process_events(np.ascontiguousarray(events))
         return True
 
-    def enqueue_inference(self, events, roi=None, roi_generation=None):
-        if events is None or len(events) == 0:
+    def enqueue_inference(self, events, roi=None, roi_generation=None, completed_until_us=None):
+        if events is None or (len(events) == 0 and completed_until_us is None):
             return 0
         if self.inference_queue is None:
             return 0
@@ -176,9 +184,12 @@ class EventPipeline:
         self._last_inference_roi_snapshot = roi_snapshot
 
         if self.inference_slicer is None:
-            chunks = [np.ascontiguousarray(events)]
+            chunks = [np.ascontiguousarray(events)] if len(events) else []
         else:
-            chunks = self.inference_slicer.consume(events)
+            if completed_until_us is None:
+                chunks = self.inference_slicer.consume(events)
+            else:
+                chunks = self.inference_slicer.consume(events, completed_until_us)
 
         queued = 0
         for chunk in chunks:
@@ -203,12 +214,6 @@ class EventPipeline:
             return None, self.roi_getter()
         roi_generation, roi = self.roi_snapshot_getter()
         return roi_generation, roi
-
-    def is_roi_generation_current(self, roi_generation):
-        if self.roi_snapshot_getter is None:
-            return True
-        current_generation, _roi = self.roi_snapshot_getter()
-        return current_generation == roi_generation
 
     def is_roi_current(self, roi):
         return self.current_roi_snapshot()[1] == roi

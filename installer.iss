@@ -29,8 +29,8 @@ UninstallDisplayIcon={app}\UI_Event.exe
 Source: "dist\UI_Event\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "scripts\run_app.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "PACKAGING.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "VERSION.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "docs\*.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\事件相机推理工具"; Filename: "{app}\UI_Event.exe"

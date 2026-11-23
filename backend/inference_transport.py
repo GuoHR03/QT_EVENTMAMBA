@@ -1,5 +1,7 @@
 """Qt/ZMQ transport construction kept outside inference lifecycle policy."""
 
+from backend.qt_thread_wait import wait_for_thread
+
 
 def create_network_thread(
     frame_queue,
@@ -35,7 +37,7 @@ def stop_network_thread(thread):
         int(getattr(thread, "cooperative_stop_timeout_ms", 2500)),
     )
     if thread.isRunning():
-        thread.wait(stop_timeout_ms)
+        wait_for_thread(thread, stop_timeout_ms)
     if thread.isRunning():
         raise RuntimeError(
             "Inference network thread did not stop cooperatively; "

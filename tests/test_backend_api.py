@@ -1,4 +1,5 @@
 import queue
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,8 +48,8 @@ class FakeInference:
         self.network_thread.invalidate_generation()
         return self.network_thread
 
-    def restart_backend(self, mode, port=5555, host="127.0.0.1"):
-        self.restart_calls.append((mode, port, host))
+    def restart_backend(self, mode, port=5555, host="127.0.0.1", *, weights_path=None):
+        self.restart_calls.append((mode, port, host, weights_path))
 
     def stop_network(self):
         self.network_thread.running = False
@@ -108,6 +109,24 @@ def _api(camera_size=None):
     return api, api.camera, api.inference, network_thread
 
 
+def test_public_state_queries_follow_replaced_services_and_applied_configuration():
+    api = BackendAPI()
+    config = PlaybackConfig(palette="Light", fps=60)
+    api.camera = SimpleNamespace(file_path="selected.h5", current_config=lambda: config)
+    api.inference = SimpleNamespace(
+        state="error", last_error="device lost", runtime_kind="windows",
+        runtime_display_name="Windows ONNX CUDA", active_model_path="selected.onnx",
+    )
+
+    assert api.input_file_path == "selected.h5"
+    assert api.current_playback_config() is config
+    assert api.inference_state == "error"
+    assert api.inference_last_error == "device lost"
+    assert api.inference_runtime_kind == "windows"
+    assert api.inference_runtime_display_name == "Windows ONNX CUDA"
+    assert api.active_model_path == "selected.onnx"
+
+
 def test_camera_start_pauses_network_until_real_source_size_is_ready():
     api, camera, _inference, network_thread = _api()
 
@@ -130,6 +149,17 @@ def test_camera_start_pauses_network_until_real_source_size_is_ready():
     assert api._pending_camera_network_thread is None
 
 
+@pytest.mark.parametrize("path", [None, "selected_ellipse.onnx"])
+def test_backend_restart_forwards_optional_model_selection(path):
+    api, camera, inference, _thread = _api()
+    api.prediction_mode = "ellipse"
+
+    api.restart_eventmamba_backend(port=6000, weights_path=path)
+
+    assert inference.restart_calls == [("ellipse", 6000, "127.0.0.1", path)]
+    assert camera.analysis_enabled_calls[-1] is False
+
+
 def test_camera_transition_failure_resumes_network_and_propagates_error():
     api, camera, _inference, network_thread = _api()
     camera.stop_error = RuntimeError("camera did not stop")
@@ -145,7 +175,8 @@ def test_camera_transition_failure_resumes_network_and_propagates_error():
 def test_inference_start_uses_ready_camera_dimensions_before_resuming():
     api, _camera, inference, network_thread = _api(camera_size=(1280, 720))
 
-    api.start_eventmamba("weights.onnx", port=6000, host="localhost")
+    api.start_eventmamba_backend("weights.onnx", port=6000, host="localhost")
+    api.start_eventmamba_network(port=6000, host="localhost")
 
     assert inference.start_calls == [
         ("weights.onnx", "center", 6000, "localhost")
@@ -160,7 +191,8 @@ def test_inference_start_uses_ready_camera_dimensions_before_resuming():
 def test_inference_start_waits_when_camera_metadata_is_not_ready():
     api, _camera, _inference, network_thread = _api(camera_size=None)
 
-    api.start_eventmamba("weights.onnx")
+    api.start_eventmamba_backend("weights.onnx")
+    api.start_eventmamba_network()
 
     assert network_thread.invalidate_count == 1
     assert network_thread.resume_count == 0

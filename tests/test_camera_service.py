@@ -5,6 +5,26 @@ import pytest
 from backend.camera_service import CameraService
 from backend.camera_service import SOURCE_MODE_FILE, SOURCE_MODE_LIVE
 from backend.lifecycle import STATE_FAILED, STATE_RUNNING, STATE_STOPPED
+from backend.latest_frame import LatestFrameMailbox
+
+
+class ImmediateFrameDispatcher:
+    """Keep lifecycle tests synchronous; real Qt scheduling has its own tests."""
+
+    def __init__(self):
+        self.mailbox = LatestFrameMailbox(lambda: self.mailbox.drain())
+
+    def begin_source(self, deliver):
+        return self.mailbox.begin_source(deliver)
+
+    def submit(self, *args):
+        return self.mailbox.submit(*args)
+
+    def clear(self):
+        self.mailbox.clear()
+
+    def connect_image_signal(self, signal, callback):
+        signal.connect(callback)
 
 
 class FakeSignal:
@@ -29,6 +49,7 @@ class FakeCameraThread:
         self.kwargs = kwargs
         self.image_signal = FakeSignal()
         self.status_signal = FakeSignal()
+        self.error_signal = FakeSignal()
         self.finished_signal = FakeSignal()
         self.progress_signal = FakeSignal()
         self.source_ready_signal = FakeSignal()
@@ -128,6 +149,7 @@ def _service(
         metadata_service=metadata_service or FakeMetadataService(),
         source_ready_callback=source_ready_callback,
         state_callback=state_callback,
+        display_dispatcher=ImmediateFrameDispatcher(),
     )
     return service, created_threads, signals
 
@@ -405,3 +427,71 @@ def test_camera_service_can_retry_cooperative_stop_after_timeout():
     assert thread.deleted
     assert not thread.terminated
     assert service.state == STATE_STOPPED
+
+
+def test_camera_error_survives_finished_and_cleanup_then_allows_restart():
+    service, threads, signals = _service()
+    service.start()
+    thread = threads[0]
+    stale_error = service._thread_error_handler
+    thread.error_signal.emit("corrupt input file")
+    thread.finished_signal.emit()
+    assert service.state == STATE_FAILED
+    assert service.last_error == "corrupt input file"
+    assert signals[2].emissions == [()]
+    service.stop(emit_finished=False, preserve_error=True)
+    assert service.thread is None
+    assert service.state == STATE_FAILED
+    assert service.last_error == "corrupt input file"
+    service.start()
+    stale_error("old queued failure")
+    assert service.thread is threads[1]
+    assert service.state == STATE_RUNNING
+    assert service.last_error is None
+    service.stop()
+
+
+def test_stop_defers_queued_finished_until_thread_handle_is_released():
+    service, threads, signals = _service()
+    service.start()
+    stale_finished = service._thread_finished_handler
+    snapshots = []
+    signals[2].connect(lambda: snapshots.append((service.thread, service.state)))
+
+    def joined(timeout):
+        stale_finished()
+        assert snapshots == []
+        return True
+
+    threads[0].wait = joined
+    service.stop()
+    assert snapshots == [(None, STATE_STOPPED)]
+    stale_finished()
+    assert len(snapshots) == 1
+
+
+def test_async_stop_retains_handle_on_timeout_and_allows_retry(monkeypatch):
+    import backend.qt_thread_join as joins
+    callbacks = []
+    class DeferredJoin:
+        def __init__(self, thread, timeout, callback):
+            callbacks.append(callback)
+    monkeypatch.setattr(joins, 'AsyncThreadJoin', DeferredJoin)
+    service, threads, signals = _service()
+    service.start()
+    thread = service.thread
+    results = []
+    service.stop_async(results.append)
+    assert service.thread is thread
+    assert results == []
+    with pytest.raises(RuntimeError, match='still in progress'):
+        service.start()
+    callbacks.pop()(False)
+    assert isinstance(results[0], RuntimeError)
+    assert service.thread is thread
+    assert not thread.deleted
+    service.stop_async(results.append)
+    callbacks.pop()(True)
+    assert results[-1] is None
+    assert service.thread is None
+    assert thread.deleted

@@ -1,0 +1,48 @@
+{
+  "gpu": "3",
+  "use_cpu": false,
+  "train_h5_path": "/home/disks/sdb/guohaoran/EventMamba/data/ini30v2/train.h5",
+  "test_h5_path": "/home/disks/sdb/guohaoran/EventMamba/data/ini30v2/test.h5",
+  "save_path": "/home/disks/sdb/guohaoran/Pointnet-eye/checkpoint/pointnet2_vsa",
+  "tensorboard_path": "/home/disks/sdb/guohaoran/Pointnet-eye/tensorboard_log/pointnet2_vsa",
+  "matrix_A_path": "",
+  "batch_size": 96,
+  "epoch": 450,
+  "num_point": 1024,
+  "candidate_pool_size": 4096,
+  "sampling_seed": 2026,
+  "pool_seed": 12026,
+  "num_workers": 0,
+  "sensor_width": 512,
+  "sensor_height": 512,
+  "spatial_factor": 0.125,
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "grad_clip": 0.05,
+  "vsa_mode": "basic",
+  "model": "PointNet2SSGVSABaseline",
+  "optimizer": "AdamW",
+  "scheduler": {
+    "name": "MultiStepLR",
+    "milestones": [
+      100,
+      300
+    ],
+    "gamma": 0.1
+  },
+  "loss": "SmoothL1Loss",
+  "dataset_time_scale": 0.1,
+  "encoding": {
+    "name": "vsa.Encode_VSA",
+    "mode": "basic",
+    "isELL": true,
+    "bessel_scale": 4.0,
+    "complex_dim": 512,
+    "matrix_source": "generated",
+    "matrix_A_path": null,
+    "matrix_alpha": 0.75,
+    "matrix_seed": 8814,
+    "matrix_row_variance": 0.5507251024246216,
+    "saved_matrix": "/home/disks/sdb/guohaoran/Pointnet-eye/checkpoint/pointnet2_vsa/matrix_A.pt"
+  }
+}

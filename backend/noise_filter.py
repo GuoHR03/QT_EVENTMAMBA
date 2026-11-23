@@ -1,4 +1,5 @@
 from threading import RLock
+from typing import Optional
 
 from backend.event_processing import (
     NOISE_FILTER_DISPLAY_NAMES,
@@ -39,12 +40,31 @@ class NoiseFilterPipeline:
         self.warning_printed = False
         self.width = None
         self.height = None
+        self.last_error: Optional[str] = None
         self._lock = RLock()
 
     @property
     def enabled(self):
         with self._lock:
             return self.algorithm is not None
+
+    @property
+    def needs_retry(self):
+        with self._lock:
+            return self.filter_type != "none" and self.algorithm is None and self.last_error is not None
+
+    def snapshot_state(self):
+        with self._lock:
+            return (self.filter_type, self.threshold_us, self.algorithm, self.output,
+                    self.warning_printed, self.last_error)
+
+    def configuration_transaction(self):
+        return self._lock
+
+    def restore_state(self, snapshot):
+        with self._lock:
+            (self.filter_type, self.threshold_us, self.algorithm, self.output,
+             self.warning_printed, self.last_error) = snapshot
 
     def initialize(self, width, height):
         with self._lock:
@@ -56,39 +76,52 @@ class NoiseFilterPipeline:
         next_filter_type = normalize_noise_filter_type(filter_type)
         next_threshold_us = max(1, int(threshold_us or 10000))
         with self._lock:
-            if next_filter_type == self.filter_type and next_threshold_us == self.threshold_us:
+            if next_filter_type == self.filter_type and next_threshold_us == self.threshold_us and not self.needs_retry:
                 return False
+            previous = self.snapshot_state()
             self.filter_type = next_filter_type
             self.threshold_us = next_threshold_us
             self.algorithm = None
             self.output = None
             self.warning_printed = False
-            if self.width is not None and self.height is not None:
-                self._initialize_locked(report_initial=False)
+            self.last_error = None
+            try:
+                if self.width is not None and self.height is not None:
+                    self._initialize_locked(report_initial=False, strict=True)
+            except Exception:
+                self.restore_state(previous)
+                raise
         return True
 
     def reset(self):
         with self._lock:
-            self.algorithm = None
-            self.output = None
-            self.warning_printed = False
-            if self.width is not None and self.height is not None:
-                self._initialize_locked(report_initial=False, report=False)
+            previous = self.snapshot_state()
+            try:
+                self.warning_printed = False
+                if self.width is not None and self.height is not None:
+                    self._initialize_locked(report_initial=False, report=False, strict=True)
+            except Exception:
+                self.restore_state(previous)
+                raise
 
-    def _initialize_locked(self, report_initial, report=True):
+    def _initialize_locked(self, report_initial, report=True, strict=False):
         self.algorithm = None
         self.output = None
+        self.last_error = None
         if self.filter_type == "none":
             if report:
                 self._report_status("[NoiseFilter] Disabled", report_initial)
             return
 
         if _METAVISION_CV_IMPORT_ERROR is not None:
+            self.last_error = f"Metavision CV unavailable: {_METAVISION_CV_IMPORT_ERROR}"
             if report:
                 self._report_status(
                     f"[NoiseFilter] Metavision CV unavailable: {_METAVISION_CV_IMPORT_ERROR}",
                     report_initial,
                 )
+            if strict:
+                raise RuntimeError(self.last_error) from _METAVISION_CV_IMPORT_ERROR
             return
 
         try:
@@ -102,6 +135,7 @@ class NoiseFilterPipeline:
                     report_initial,
                 )
         except Exception as exc:
+            self.last_error = str(exc) or type(exc).__name__
             if report:
                 self._report_status(
                     f"[NoiseFilter] Failed to initialize {self.filter_type}: {exc}",
@@ -109,6 +143,8 @@ class NoiseFilterPipeline:
                 )
             self.algorithm = None
             self.output = None
+            if strict:
+                raise
 
     def apply(self, events):
         with self._lock:

@@ -1,4 +1,7 @@
 import argparse
+import json
+import math
+from pathlib import Path
 import time
 
 import numpy as np
@@ -96,6 +99,42 @@ def benchmark_mode(socket, events, mode, repeats):
     }
 
 
+def soak_backend(socket, events, duration_s):
+    """Exercise real mode transitions and inference for a bounded wall time."""
+    started = time.monotonic()
+    timings = []
+    providers = set()
+    counts = {"center": 0, "ellipse": 0}
+    while time.monotonic() - started < duration_s:
+        mode = "center" if (len(timings) // 100) % 2 == 0 else "ellipse"
+        if len(timings) % 100 == 0:
+            configure_mode(socket, mode)
+        request_started = time.perf_counter()
+        response = request_prediction(socket, events, mode)
+        elapsed = (time.perf_counter() - request_started) * 1000
+        values = np.asarray(response["values"], dtype=np.float64)
+        if values.shape != ((2,) if mode == "center" else (5,)) or not np.isfinite(values).all():
+            raise RuntimeError(f"Invalid {mode} prediction during soak: {response}")
+        execution = response.get("execution", {})
+        provider = execution.get("provider")
+        if provider not in ("CUDAExecutionProvider", "CPUExecutionProvider"):
+            raise RuntimeError(f"Missing execution device feedback: {response}")
+        providers.add(provider)
+        counts[mode] += 1
+        timings.append(elapsed)
+    return {
+        "duration_s": time.monotonic() - started,
+        "requested_duration_s": duration_s,
+        "predictions": counts,
+        "providers": sorted(providers),
+        "roundtrip_p50_ms": float(np.percentile(timings, 50)),
+        "roundtrip_p95_ms": float(np.percentile(timings, 95)),
+        "roundtrip_p99_ms": float(np.percentile(timings, 99)),
+        "roundtrip_max_ms": max(timings),
+        "input": "seed-7 synthetic events, synchronous requests",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Exercise both models in an already-running packaged backend."
@@ -104,9 +143,15 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--timeout-s", type=float, default=90.0)
     parser.add_argument("--benchmark-repeats", type=int, default=0)
+    parser.add_argument("--soak-seconds", type=float, default=0)
+    parser.add_argument("--soak-output", type=Path)
     args = parser.parse_args()
     if args.benchmark_repeats < 0:
         parser.error("--benchmark-repeats must be non-negative")
+    if not math.isfinite(args.soak_seconds) or args.soak_seconds < 0:
+        parser.error("--soak-seconds must be finite and non-negative")
+    if args.soak_output and not args.soak_seconds:
+        parser.error("--soak-output requires --soak-seconds")
 
     context = zmq.Context()
     socket = None
@@ -118,6 +163,7 @@ def main():
             args.timeout_s,
         )
         events = np.random.default_rng(7).random((1024, 3), dtype=np.float32)
+        events[:, 0] *= np.float32(0.1)
         center = run_prediction(socket, events, "center")
         ellipse = run_prediction(socket, events, "ellipse")
         center_again = run_prediction(socket, events, "center")
@@ -135,6 +181,12 @@ def main():
             f"ellipse_values={len(ellipse['values'])} "
             f"center_after_switch_values={len(center_again['values'])}"
         )
+        if args.soak_seconds:
+            report = soak_backend(socket, events, args.soak_seconds)
+            if args.soak_output:
+                args.soak_output.parent.mkdir(parents=True, exist_ok=True)
+                args.soak_output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print("BACKEND_SOAK_OK " + json.dumps(report), flush=True)
         if args.benchmark_repeats:
             center_benchmark = benchmark_mode(
                 socket, events, "center", args.benchmark_repeats

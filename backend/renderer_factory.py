@@ -1,5 +1,5 @@
 import logging
-from threading import Lock
+from threading import RLock
 
 from backend.frame_renderer import FrameRenderer
 from backend.palettes import metavision_palette
@@ -20,17 +20,17 @@ class MetavisionFrameRenderer(FrameRenderer):
         self.fps = normalize_fps(fps)
         self.palette_type = palette_type
         self.frame_callback = frame_callback
-        self._lock = Lock()
+        self._lock = RLock()
         self._closed = False
         self._generator_factory = generator_factory or _create_periodic_frame_generator
         self._generator = self._build_generator()
 
-    def _build_generator(self):
+    def _build_generator(self, palette_type=None, fps=None):
         return self._generator_factory(
             self.width,
             self.height,
-            self.fps,
-            self.palette_type,
+            self.fps if fps is None else fps,
+            self.palette_type if palette_type is None else palette_type,
             self.frame_callback,
         )
 
@@ -48,9 +48,10 @@ class MetavisionFrameRenderer(FrameRenderer):
                 return False
             if next_palette == self.palette_type and next_fps == self.fps:
                 return False
+            generator = self._build_generator(next_palette, next_fps)
             self.palette_type = next_palette
             self.fps = next_fps
-            self._generator = self._build_generator()
+            self._generator = generator
         return True
 
     def reset(self):
@@ -59,6 +60,18 @@ class MetavisionFrameRenderer(FrameRenderer):
                 return False
             self._generator = self._build_generator()
         return True
+
+    def snapshot_state(self):
+        with self._lock:
+            return self.palette_type, self.fps, self._generator
+
+    def configuration_transaction(self):
+        return self._lock
+
+    def restore_state(self, snapshot):
+        with self._lock:
+            if not self._closed:
+                self.palette_type, self.fps, self._generator = snapshot
 
     def close(self):
         with self._lock:

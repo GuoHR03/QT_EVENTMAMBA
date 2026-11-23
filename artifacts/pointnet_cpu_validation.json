@@ -1,0 +1,96 @@
+{
+  "dataset": "artifacts/experimental/id001_h5_exact_eval.npz",
+  "sample_count": 794,
+  "models": {
+    "pointnet_direct": {
+      "label": "pointnet_direct",
+      "provider": "CPUExecutionProvider",
+      "raw_max_abs_error": 3.0994415283203125e-06,
+      "decoder_max_abs_error": 0,
+      "mean_inference_ms": 12.82839748112723,
+      "center_error_mean_px": 32.49991989135742,
+      "center_p3": 0.011335012594458438,
+      "center_p10": 0.09319899244332494,
+      "axis_error_mean_px": [
+        4.48277473449707,
+        3.2507035732269287
+      ],
+      "angle_error_mean_degrees": 9.942840576171875
+    },
+    "pointnet_vsa": {
+      "label": "pointnet_vsa",
+      "provider": "CPUExecutionProvider",
+      "raw_max_abs_error": 1.3932585716247559e-06,
+      "decoder_max_abs_error": 5.066394805908203e-07,
+      "mean_inference_ms": 13.943896851373628,
+      "center_error_mean_px": 27.95528221130371,
+      "center_p3": 0.013853904282115869,
+      "center_p10": 0.1297229219143577,
+      "axis_error_mean_px": [
+        4.763120651245117,
+        4.394803524017334
+      ],
+      "angle_error_mean_degrees": 10.684511184692383
+    },
+    "pointnet2_ball_vsa": {
+      "label": "pointnet2_ball_vsa",
+      "provider": "CPUExecutionProvider",
+      "raw_max_abs_error": 9.57399606704712e-07,
+      "decoder_max_abs_error": 6.556510925292969e-07,
+      "mean_inference_ms": 119.56242569269916,
+      "center_error_mean_px": 27.638092041015625,
+      "center_p3": 0.013853904282115869,
+      "center_p10": 0.14357682619647355,
+      "axis_error_mean_px": [
+        4.538122653961182,
+        4.87407112121582
+      ],
+      "angle_error_mean_degrees": 12.99185562133789
+    },
+    "pointnet2_knn_direct": {
+      "label": "pointnet2_knn_direct",
+      "provider": "CPUExecutionProvider",
+      "raw_max_abs_error": 3.635883331298828e-06,
+      "decoder_max_abs_error": 0,
+      "mean_inference_ms": 41.584100503768006,
+      "center_error_mean_px": 25.209293365478516,
+      "center_p3": 0.017632241813602016,
+      "center_p10": 0.15994962216624686,
+      "axis_error_mean_px": [
+        4.137232780456543,
+        2.8440775871276855
+      ],
+      "angle_error_mean_degrees": 8.22087574005127
+    },
+    "pointnet2_knn_complete": {
+      "label": "pointnet2_knn_complete",
+      "provider": "CPUExecutionProvider",
+      "raw_max_abs_error": 0.0003501474857330322,
+      "decoder_max_abs_error": 5.960464477539062e-07,
+      "mean_inference_ms": 42.88192040303673,
+      "center_error_mean_px": 20.886388778686523,
+      "center_p3": 0.021410579345088162,
+      "center_p10": 0.19269521410579346,
+      "axis_error_mean_px": [
+        5.237895488739014,
+        4.876572608947754
+      ],
+      "angle_error_mean_degrees": 11.600029945373535
+    },
+    "pointnet2_fused_vsa": {
+      "label": "pointnet2_fused_vsa",
+      "provider": "CPUExecutionProvider",
+      "raw_max_abs_error": 9.173154830932617e-05,
+      "decoder_max_abs_error": 6.556510925292969e-07,
+      "mean_inference_ms": 82.04362695214604,
+      "center_error_mean_px": 13.469220161437988,
+      "center_p3": 0.061712846347607056,
+      "center_p10": 0.4596977329974811,
+      "axis_error_mean_px": [
+        3.9498088359832764,
+        3.843249797821045
+      ],
+      "angle_error_mean_degrees": 10.403426170349121
+    }
+  }
+}

@@ -1,5 +1,8 @@
+import math
 import sys
 import types
+
+import pytest
 
 
 # The default CI interpreter may have the PyQt6 package without loadable Qt
@@ -160,6 +163,34 @@ def test_draw_ellipse_scales_axes_to_effective_roi(monkeypatch):
     )
 
     assert painter.ellipse == ((0, 0), 20.0, 12.0)
+
+
+def test_ellipse_axes_are_correct_after_anisotropic_frame_scaling():
+    major, minor, angle = prediction_overlay._transform_ellipse_axes(
+        major=0.25,
+        minor=0.1,
+        angle=math.pi / 4,
+        scale_width=FRAME_WIDTH * (512.0 / 640.0),
+        scale_height=FRAME_HEIGHT * (512.0 / 480.0),
+    )
+
+    assert major == pytest.approx(227.92862226)
+    assert minor == pytest.approx(86.25858308)
+    assert math.degrees(angle) == pytest.approx(34.03075977)
+
+
+def test_square_scaling_preserves_ellipse_axes_and_angle():
+    major, minor, angle = prediction_overlay._transform_ellipse_axes(
+        major=0.25,
+        minor=0.1,
+        angle=math.pi / 4,
+        scale_width=512,
+        scale_height=512,
+    )
+
+    assert major == pytest.approx(128.0)
+    assert minor == pytest.approx(51.2)
+    assert angle == pytest.approx(math.pi / 4)
 
 
 def test_roi_settings_message_accepts_cleared_roi():

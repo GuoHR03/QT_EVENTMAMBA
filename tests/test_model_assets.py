@@ -19,16 +19,19 @@ def test_validate_center_asset_requires_weight_file():
         validate_model_asset(MODE_CENTER, "missing.pth", exists=lambda _: False)
 
 
-def test_validate_ellipse_asset_requires_matrix_file():
-    def exists(path):
-        return path.endswith("ellipse.pth")
+def test_validate_direct_ellipse_asset_requires_no_matrix(tmp_path):
+    weights = tmp_path / "ellipse.pth"
+    weights.write_bytes(b"weights")
+    (tmp_path / "args.json").write_text('{"model": "PointNetDirectBaseline"}')
+    asset = validate_model_asset(MODE_ELLIPSE, str(weights))
+    assert asset.matrix_path is None
 
+
+def test_validate_vsa_ellipse_asset_requires_training_matrix(tmp_path):
+    weights = tmp_path / "ellipse.pth"
+    weights.write_bytes(b"weights")
+    (tmp_path / "args.json").write_text('{"encoding": {"mode": "complete", "bessel_scale": 4}}')
     with pytest.raises(FileNotFoundError, match="matrix_A.pt"):
-        validate_model_asset(MODE_ELLIPSE, os.path.join("models", "ellipse.pth"), exists=exists)
-
-
-def test_validate_ellipse_asset_returns_matrix_path():
-    asset = validate_model_asset(MODE_ELLIPSE, os.path.join("models", "ellipse.pth"), exists=lambda _: True)
-
-    assert asset.mode == MODE_ELLIPSE
-    assert asset.matrix_path == os.path.join("models", "matrix_A.pt")
+        validate_model_asset(MODE_ELLIPSE, str(weights))
+    (tmp_path / "matrix_A.pt").write_bytes(b"matrix")
+    assert validate_model_asset(MODE_ELLIPSE, str(weights)).matrix_path == str(tmp_path / "matrix_A.pt")

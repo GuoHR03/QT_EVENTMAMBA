@@ -1,0 +1,56 @@
+{
+  "pointnet_direct": {
+    "provider": "CUDAExecutionProvider",
+    "raw_max_abs_error": 2.2649765014648438e-06,
+    "decoded_max_abs_error": 2.2649765014648438e-06,
+    "coordinate_axes_max_abs_error": 7.152557373046875e-07,
+    "angle_max_abs_error_rad": 2.2649765014648438e-06,
+    "inference_mean_ms": 2.430706665230294,
+    "inference_p95_ms": 3.361789975315332
+  },
+  "pointnet_vsa": {
+    "provider": "CUDAExecutionProvider",
+    "raw_max_abs_error": 1.1175870895385742e-06,
+    "decoded_max_abs_error": 2.9802322387695312e-06,
+    "coordinate_axes_max_abs_error": 4.172325134277344e-07,
+    "angle_max_abs_error_rad": 2.9802322387695312e-06,
+    "inference_mean_ms": 3.3392333425581455,
+    "inference_p95_ms": 5.042450060136616
+  },
+  "pointnet2_ball_vsa": {
+    "provider": "CUDAExecutionProvider",
+    "raw_max_abs_error": 5.438923835754395e-07,
+    "decoded_max_abs_error": 9.5367431640625e-07,
+    "coordinate_axes_max_abs_error": 6.556510925292969e-07,
+    "angle_max_abs_error_rad": 9.5367431640625e-07,
+    "inference_mean_ms": 19.3566066523393,
+    "inference_p95_ms": 25.378170004114505
+  },
+  "pointnet2_knn_direct": {
+    "provider": "CUDAExecutionProvider",
+    "raw_max_abs_error": 0.0012859106063842773,
+    "decoded_max_abs_error": 0.0012859106063842773,
+    "coordinate_axes_max_abs_error": 0.00029277801513671875,
+    "angle_max_abs_error_rad": 0.0012859106063842773,
+    "inference_mean_ms": 12.858133336218694,
+    "inference_p95_ms": 14.842899946961552
+  },
+  "pointnet2_knn_complete": {
+    "provider": "CUDAExecutionProvider",
+    "raw_max_abs_error": 0.00035008788108825684,
+    "decoded_max_abs_error": 0.0009115934371948242,
+    "coordinate_axes_max_abs_error": 0.0001850724220275879,
+    "angle_max_abs_error_rad": 0.0009115934371948242,
+    "inference_mean_ms": 13.704773325783512,
+    "inference_p95_ms": 16.483820020221174
+  },
+  "pointnet2_fused_vsa": {
+    "provider": "CUDAExecutionProvider",
+    "raw_max_abs_error": 0.00011742115020751953,
+    "decoded_max_abs_error": 0.0013732314109802246,
+    "coordinate_axes_max_abs_error": 4.1872262954711914e-05,
+    "angle_max_abs_error_rad": 0.0013731718063354492,
+    "inference_mean_ms": 17.6232266627873,
+    "inference_p95_ms": 25.964650022797283
+  }
+}

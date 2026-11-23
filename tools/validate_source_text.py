@@ -23,6 +23,7 @@ TEXT_SUFFIXES = {
 }
 SOURCE_DIRECTORIES = (
     ".github",
+    "docs",
     "app",
     "backend",
     "native",

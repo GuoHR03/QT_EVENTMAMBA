@@ -37,6 +37,38 @@ class TrackingSlicer:
         self.reset_calls += 1
 
 
+def test_fragmented_windows_match_single_batch_and_survive_later_input():
+    events = np.zeros(50000, dtype=EVENT_CD_DTYPE)
+    events["t"] = np.arange(len(events))
+    whole = EventWindowSlicer(20000)
+    expected = whole.consume(events)
+    expected.extend(whole.consume(None, completed_until_us=60000))
+    fragmented = EventWindowSlicer(20000)
+    actual = []
+    for batch in np.array_split(events, 500):
+        actual.extend(fragmented.consume(batch))
+    actual.extend(fragmented.consume(None, completed_until_us=60000))
+    assert len(actual) == len(expected) == 3
+    later = events.copy()
+    later["t"] += 1000000
+    fragmented.consume(later)
+    fragmented.reset()
+    assert fragmented.buffer is None
+    for left, right in zip(actual, expected):
+        np.testing.assert_array_equal(left, right)
+
+
+def test_fragmented_window_finishes_before_large_timestamp_gap():
+    slicer = EventWindowSlicer(20)
+    events = np.zeros(5, dtype=EVENT_CD_DTYPE)
+    events["t"] = [0, 1, 19, 1000000, 1000001]
+    for batch in (events[:1], events[1:2]):
+        assert slicer.consume(batch) == []
+    chunks = slicer.consume(events[2:])
+    assert [chunk["t"].tolist() for chunk in chunks] == [[0, 1, 19]]
+    assert slicer.buffer["t"].tolist() == [1000000, 1000001]
+
+
 def test_event_window_slicer_preserves_windows_across_input_batches():
     slicer = EventWindowSlicer(20000)
     first = np.array([(1, 1, 1, 0), (2, 2, 1, 10000)], dtype=EVENT_CD_DTYPE)
@@ -63,6 +95,31 @@ def test_event_window_slicer_keeps_boundary_event_for_next_window():
 
     assert [chunk["t"].tolist() for chunk in chunks] == [[0], [20000]]
     assert slicer.buffer["t"].tolist() == [40000]
+
+
+def test_replay_time_can_complete_a_window_without_a_future_event():
+    slicer = EventWindowSlicer(20000)
+    events = np.array([(1, 1, 1, 0), (2, 2, 1, 19000)], dtype=EVENT_CD_DTYPE)
+    assert slicer.consume(events, completed_until_us=19999) == []
+    completed = slicer.consume(None, completed_until_us=20000)
+    assert len(completed) == 1
+    assert np.array_equal(completed[0], events)
+    assert slicer.consume(None, completed_until_us=40000) == []
+
+
+def test_replay_time_completion_rejects_stale_roi_generation():
+    generation = [0]
+    outputs = queue.Queue()
+    pipeline = EventPipeline(lambda: None, PassthroughFilter(), None, outputs, 20000,
+        roi_snapshot_getter=lambda: (generation[0], None),
+        inference_generation_is_current=lambda value: value == generation[0])
+    events = np.array([(1, 1, 1, 0), (2, 2, 1, 19000)], dtype=EVENT_CD_DTYPE)
+    pipeline.process_events(events, render=False, roi_snapshot=(0, None), completed_until_us=19000)
+    generation[0] = 1
+    pipeline.process_events(events[:0], render=False, roi_snapshot=(0, None), completed_until_us=20000)
+    assert outputs.empty()
+    pipeline.process_events(events[:0], render=False, roi_snapshot=(1, None), completed_until_us=20000)
+    assert outputs.empty()
 
 
 def test_event_pipeline_normalizes_filters_renders_and_slices_inference():

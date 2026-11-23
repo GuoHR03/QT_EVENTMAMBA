@@ -2,7 +2,7 @@
 
 import argparse
 import json
-import os
+import sys
 import time
 from pathlib import Path
 
@@ -11,17 +11,11 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper
 
-from onnx_cuda_runtime import preload_cuda_dlls
-
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CUDA_12_BIN = Path(
-    os.environ.get(
-        "CUDA_PATH_V12_2",
-        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.2",
-    )
-) / "bin"
-_DLL_DIRECTORY_HANDLES = []
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from backend.windows_onnx_runtime import prepare_windows_cuda_runtime
 
 
 def stable_softplus(value):
@@ -149,7 +143,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--dll",
-        default="native/selective_scan_ort/build/vs174_mismatch/eventmamba_selective_scan.dll",
+        default="native/selective_scan_ort/bin/eventmamba_selective_scan.dll",
     )
     parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--seed", type=int, default=7)
@@ -158,9 +152,7 @@ def main():
     dll = (PROJECT_ROOT / args.dll).resolve()
     if not dll.is_file():
         raise FileNotFoundError(f"Custom operator DLL not found: {dll}")
-    if CUDA_12_BIN.is_dir() and os.name == "nt":
-        _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(str(CUDA_12_BIN)))
-    cuda_runtime_dirs = preload_cuda_dlls()
+    cuda_runtime_dirs = prepare_windows_cuda_runtime()
     if "CUDAExecutionProvider" not in ort.get_available_providers():
         raise RuntimeError(f"CUDA provider unavailable: {ort.get_available_providers()}")
 
@@ -176,7 +168,6 @@ def main():
         "provider": "CUDAExecutionProvider",
         "onnxruntime_version": ort.__version__,
         "dll": str(dll),
-        "cuda_12_bin": str(CUDA_12_BIN),
         "cuda_runtime_dirs": cuda_runtime_dirs,
         "cases": results,
         "estimated_six_scan_ms": 2.0 * sum(item["mean_ms"] for item in results),

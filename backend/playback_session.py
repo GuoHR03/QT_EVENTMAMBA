@@ -30,7 +30,7 @@ class PlaybackSession:
         self.context.wait_for_stop = self._stop_requested.wait
 
     def is_running(self):
-        return self.state in (STATE_STARTING, STATE_RUNNING)
+        return not self._stop_requested.is_set() and self.state in (STATE_STARTING, STATE_RUNNING)
 
     @property
     def state(self):
@@ -58,8 +58,10 @@ class PlaybackSession:
             metadata = self.source.metadata()
             self.context.noise_filter.initialize(metadata.width, metadata.height)
             self._start_worker()
-            if self.is_running():
-                self._lifecycle.transition(STATE_RUNNING)
+            if self._lifecycle.transition_if(
+                STATE_RUNNING,
+                lambda: self.state == STATE_STARTING and not self._stop_requested.is_set(),
+            ):
                 run_camera_source(self.source, self.context)
                 completed_naturally = not self._stop_requested.is_set()
         finally:
@@ -70,9 +72,11 @@ class PlaybackSession:
             close_camera_source(self.source)
 
     def stop(self):
-        if self.state in (STATE_STOPPED, STATE_FAILED):
+        if not self._lifecycle.transition_if(
+            STATE_STOPPING,
+            lambda: self.state in (STATE_STARTING, STATE_RUNNING, STATE_STOPPING),
+        ):
             return
-        self._lifecycle.transition(STATE_STOPPING)
         if self._stop_requested.is_set():
             return
         self._stop_requested.set()
@@ -82,10 +86,11 @@ class PlaybackSession:
         self._request_worker_stop(discard_pending=True)
 
     def _start_worker(self):
-        if self.inference_worker is None or self._worker_stop_requested:
-            return
-        self.inference_worker.start()
-        self._worker_started = True
+        with self._worker_stop_lock:
+            if self.inference_worker is None or self._worker_stop_requested:
+                return
+            self.inference_worker.start()
+            self._worker_started = True
 
     def _request_worker_stop(self, discard_pending):
         if self.inference_worker is None:

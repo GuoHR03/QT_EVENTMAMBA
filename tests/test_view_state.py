@@ -93,7 +93,7 @@ def test_view_state_updates_camera_and_recording_visual_roles():
     assert ("camera", "已停止", "idle") in view.statuses
 
 
-def test_file_mode_uses_playback_labels_and_disables_recording():
+def test_file_mode_uses_playback_labels():
     view = FakeView()
     view.controller.source_mode = "raw"
     view.controller.input_file_path = "C:/records/events.raw"
@@ -102,7 +102,17 @@ def test_file_mode_uses_playback_labels_and_disables_recording():
     state.set_camera_running()
 
     assert view.start_camera_button.text == "停止播放"
-    assert view.record_button.enabled is False
+
+
+def test_camera_status_rendering_does_not_overwrite_recording_controls():
+    view = FakeView()
+    state = MainViewState(view)
+    state.set_recording_running()
+
+    state.set_camera_running()
+
+    assert view.record_button.text == "停止录制"
+    assert view.record_button.properties["buttonRole"] == "danger"
 
 
 def test_view_state_updates_model_status_and_selected_paths():

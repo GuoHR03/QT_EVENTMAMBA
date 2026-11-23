@@ -49,11 +49,14 @@ def make_config_response(predictor, prediction_mode):
         )
     else:
         message = f"相机参数初始化成功\n预测模式: {prediction_mode}"
+    execution = getattr(predictor.predictor, "execution_info", None)
+    extra = {"execution": dict(execution)} if execution is not None else {}
     return make_status_response(
         message,
         width=predictor.width,
         height=predictor.height,
         mode=prediction_mode,
+        **extra,
     )
 
 
@@ -71,4 +74,6 @@ def process_inference_request(predictor, data):
         cropped=is_cropped,
         mode=predictor.current_mode,
         inference_ms=inference_ms,
+        stage_ms=getattr(predictor.predictor, "last_stage_ms", None),
+        execution=getattr(predictor.predictor, "execution_info", None),
     )
