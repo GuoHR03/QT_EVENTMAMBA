@@ -132,6 +132,9 @@ class WindowsOnnxPredictor:
 
         options = ort.SessionOptions()
         options.log_severity_level = 3
+        # The CUDA center model handles one request at a time. Avoid a
+        # per-core CPU worker pool competing with replay and rendering.
+        options.intra_op_num_threads = 1
         options.register_custom_ops_library(self.custom_op_library)
         self.session = ort.InferenceSession(
             self.model_path,

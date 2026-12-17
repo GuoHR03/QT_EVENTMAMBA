@@ -282,6 +282,34 @@ def test_dynamic_replay_iterator_anchors_sleep_to_start_ts_after_seek():
     assert sleeps == [pytest.approx(0.02)]
 
 
+@pytest.mark.parametrize("factor", [0.5, 1.0, 2.0])
+def test_fast_seek_preserves_all_events_and_paces_after_first_frame(factor):
+    clock = [0.0]
+    timestamps = [4020000, 4040000, 4060000, 4080000]
+
+    def advance(duration):
+        clock[0] += duration
+
+    iterator = DynamicReplayEventsIterator(
+        FakeMetavisionIterator(timestamps, start_ts=4000000),
+        replay_factor=factor, sleep=advance, now=lambda: clock[0], fast_seek=True,
+    )
+    observed = [(int(events["t"][0]), clock[0]) for events in iterator]
+    assert [ts for ts, _ in observed] == timestamps
+    assert [t for _, t in observed] == pytest.approx([0, 0, 0.02 / factor, 0.04 / factor])
+
+
+def test_fast_seek_stop_during_first_slice_does_not_publish_a_second_slice():
+    iterator = DynamicReplayEventsIterator(
+        FakeMetavisionIterator([4020000, 4040000], start_ts=4000000),
+        fast_seek=True, sleep=lambda _: pytest.fail("unexpected wait"),
+    )
+    stream = iter(iterator)
+    next(stream)
+    iterator.request_stop()
+    assert list(stream) == []
+
+
 def test_dynamic_replay_iterator_reanchors_when_speed_changes_during_sleep():
     current_time = [0.0]
     replay_factor = [0.25]

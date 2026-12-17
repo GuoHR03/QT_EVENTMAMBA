@@ -67,7 +67,7 @@ def run_scenario(scenario):
         workers.append(worker)
         return worker
 
-    metadata = SimpleNamespace(duration_hint=lambda path: 0,
+    metadata = SimpleNamespace(cancel_pending=lambda: None, duration_hint=lambda path: 0,
                                ensure_duration_scan=lambda *args, **kwargs: False)
     service = CameraService(queue.Queue(), outputs.image, outputs.status,
                             outputs.finished, outputs.progress,

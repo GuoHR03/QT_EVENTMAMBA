@@ -44,6 +44,110 @@ class InferenceSessionCoordinator:
     def prediction_mode(self):
         return self._prediction_mode_getter()
 
+    def is_inference_running(self):
+        running = self.inference.is_running()
+        if not running:
+            self.camera.set_analysis_enabled(False)
+        return running
+
+    def accepts_result(self, generation):
+        thread = self.inference.network_thread
+        return thread is not None and thread.is_generation_current(generation)
+
+    def change_backend(self, operation, *args, **kwargs):
+        # Keep preview live while the model loads. Only CONFIG + resume
+        # on a usable connection can re-enable event window generation.
+        self.camera.set_analysis_enabled(False)
+        return operation(*args, **kwargs)
+
+    def start_network(self, host, port):
+        self.camera.set_analysis_enabled(False)
+        thread = self.inference.start_network(host=host, port=port, start_paused=True)
+        self.configure_network_for_camera(thread)
+        return thread
+
+    def _prepare_network_stop(self, *, best_effort=False):
+        self.camera.set_analysis_enabled(False)
+        thread = self.inference.network_thread
+        if thread is not None:
+            try:
+                thread.invalidate_generation()
+            except Exception:
+                if not best_effort:
+                    raise
+                LOGGER.exception("Failed to invalidate inference generation")
+
+    def stop_network(self):
+        # Synchronous cleanup must still attempt to stop an invalid Qt handle.
+        self._prepare_network_stop(best_effort=True)
+        result = self.inference.stop_network()
+        # A failed stop must retain the pending handle for a retry.
+        self.pending_network_thread = None
+        return result
+
+    def stop_network_async(self, completed):
+        self._prepare_network_stop()
+
+        def stopped(error):
+            if error is None:
+                self.pending_network_thread = None
+            completed(error)
+
+        self.inference.stop_network_async(stopped)
+
+    def stop_camera(self, preserve_error=False):
+        network_thread = self.invalidate_for_camera_transition()
+        try:
+            if preserve_error:
+                return self.camera.stop(emit_finished=False, preserve_error=True)
+            return self.camera.stop(emit_finished=False)
+        finally:
+            self.resume_network_thread(network_thread)
+
+    def stop_camera_async(self, completed, preserve_error=False):
+        network_thread = self.invalidate_for_camera_transition()
+
+        def stopped(error):
+            try:
+                self.resume_network_thread(network_thread)
+            except Exception as exc:
+                error = error or exc
+            completed(error)
+
+        try:
+            self.camera.stop_async(stopped, preserve_error=preserve_error)
+        except Exception:
+            self.resume_network_thread(network_thread)
+            raise
+
+    def update_playback_config(self, config):
+        previous = self.camera.current_config()
+        retry = self.camera.filter_retry_pending
+        if previous == config and not retry:
+            return False
+
+        # Only these fields can change without invalidating inference data.
+        display_only = previous.with_updates(
+            palette=config.palette, fps=config.fps, replay_factor=config.replay_factor,
+        ) == config
+        if display_only and not retry:
+            restarted = self.camera.apply_config(config)
+        else:
+            restarted = self.run_camera_transition(
+                lambda: self.camera.apply_config(config),
+                on_no_restart=self.configure_network_for_camera,
+            )
+        LOGGER.info(
+            "Playback config updated: palette=%s, fps=%s, speed=%sx, roi=%s, noise=%s/%sus",
+            config.palette,
+            config.fps,
+            config.replay_factor,
+            config.roi,
+            config.noise_filter_type,
+            config.noise_filter_threshold_us,
+        )
+        return restarted
+
     def enqueue_camera_config(self, width=None, height=None, network_thread=None):
         if not self.camera.is_running():
             return False
@@ -61,10 +165,8 @@ class InferenceSessionCoordinator:
             "prediction_mode": self.prediction_mode,
         }
         if network_thread is not None:
-            replace_pending = getattr(network_thread, "replace_pending_payload", None)
-            if callable(replace_pending):
-                replace_pending(payload)
-                return True
+            network_thread.replace_pending_payload(payload)
+            return True
         return self.replace_queue_payload(payload)
 
     def replace_queue_payload(self, payload):
@@ -82,27 +184,20 @@ class InferenceSessionCoordinator:
         return False
 
     def active_network_thread(self):
-        thread = getattr(self.inference, "network_thread", None)
+        thread = self.inference.network_thread
         return thread if self.network_thread_is_usable(thread) else None
 
     def network_thread_is_usable(self, thread):
-        current_thread = getattr(self.inference, "network_thread", None)
+        current_thread = self.inference.network_thread
         if thread is None or thread is not current_thread:
             return False
-        is_running = getattr(self.inference, "is_running", None)
-        if callable(is_running):
-            try:
-                if not is_running():
-                    return False
-            except RuntimeError:
-                return False
-        elif getattr(self.inference, "state", STATE_RUNNING) != STATE_RUNNING:
-            return False
-        if not bool(getattr(thread, "running", True)):
+        if self.inference.state != STATE_RUNNING:
             return False
         try:
-            return bool(thread.isRunning())
-        except (AttributeError, RuntimeError):
+            # InferenceService checks QThread.isRunning() and process liveness.
+            return bool(self.inference.is_running())
+        except RuntimeError:
+            # Qt may have destroyed the underlying C++ object.
             return False
 
     def invalidate_for_camera_transition(self):
@@ -110,30 +205,30 @@ class InferenceSessionCoordinator:
         thread = self.active_network_thread()
         if thread is None:
             return None
-        invalidate = getattr(thread, "invalidate_generation", None)
-        if not callable(invalidate):
-            return None
-        invalidate()
+        thread.invalidate_generation()
         self.pending_network_thread = thread
         return thread
 
     def resume_network_thread(self, thread):
         if not self.network_thread_is_usable(thread):
             return False
-        resume = getattr(thread, "resume_generation", None)
-        if callable(resume):
-            resume()
+        thread.resume_generation()
         self.camera.set_analysis_enabled(True)
         if self.pending_network_thread is thread:
             self.pending_network_thread = None
         return True
 
-    def run_camera_transition(self, network_thread, operation):
+    def run_camera_transition(self, operation, *, on_no_restart=None):
+        """A restarted source resumes through source_ready, never before CONFIG."""
+        thread = self.invalidate_for_camera_transition()
         try:
-            return operation()
+            result = operation()
         except Exception:
-            self.resume_network_thread(network_thread)
+            self.resume_network_thread(thread)
             raise
+        if on_no_restart is not None and not result:
+            on_no_restart(thread)
+        return result
 
     def handle_camera_source_ready(self, width, height):
         network_thread = self.pending_network_thread

@@ -10,8 +10,28 @@ def ui_thread_wait_in_progress():
     return bool(getattr(_WAIT_CONTEXT, "depth", 0))
 
 
+def request_thread_stop(thread, default_timeout_ms):
+    thread.stop()
+    interrupt = getattr(thread, "requestInterruption", None)
+    if callable(interrupt):
+        interrupt()
+    return max(1, int(getattr(thread, "cooperative_stop_timeout_ms", default_timeout_ms)))
+
+
+def defer_stop_completion(completed):
+    from PyQt6.QtCore import QTimer
+
+    QTimer.singleShot(0, lambda: completed(None))
+
+
+def wait_for_thread_async(thread, timeout_ms, callback):
+    from backend.qt_thread_join import AsyncThreadJoin
+
+    return AsyncThreadJoin(thread, timeout_ms, callback)
+
+
 def wait_for_thread(thread, timeout_ms):
-    from PyQt6.QtCore import QCoreApplication, QEventLoop, QThread, QTimer
+    from PyQt6.QtCore import QCoreApplication, QEventLoop, QThread
 
     app = QCoreApplication.instance()
     if (not isinstance(thread, QThread) or app is None
@@ -21,28 +41,20 @@ def wait_for_thread(thread, timeout_ms):
         return True
 
     loop = QEventLoop()
-    poll = QTimer()
-    poll.setInterval(10)
-    deadline = QTimer()
-    deadline.setSingleShot(True)
-    joined = [False]
+    joined = False
 
-    def check_finished():
-        if thread.wait(0):
-            joined[0] = True
-            loop.quit()
+    def completed(success):
+        nonlocal joined
+        joined = success
+        loop.quit()
 
-    poll.timeout.connect(check_finished)
-    deadline.timeout.connect(loop.quit)
+    join = wait_for_thread_async(thread, timeout_ms, completed)
     _WAIT_CONTEXT.depth = getattr(_WAIT_CONTEXT, "depth", 0) + 1
     try:
-        poll.start()
-        deadline.start(max(1, int(timeout_ms)))
         # Timers, queued results and repainting continue, but user input cannot
         # start another operation while the caller's transition is unfinished.
         loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-        return joined[0] or thread.wait(0)
+        return joined or thread.wait(0)
     finally:
-        poll.stop()
-        deadline.stop()
+        join.cancel()
         _WAIT_CONTEXT.depth -= 1

@@ -2,7 +2,6 @@ from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Optional, Tuple
 
-from backend.event_processing import normalize_noise_filter_type
 from backend.replay_clock import normalize_fps
 from backend.replay_speed import normalize_replay_factor
 from backend.settings import (
@@ -11,6 +10,63 @@ from backend.settings import (
     DEFAULT_NOISE_FILTER_THRESHOLD_US,
     DEFAULT_REPLAY_FACTOR,
 )
+
+
+NOISE_FILTER_ALIASES = {
+    "": "none",
+    "none": "none",
+    "off": "none",
+    "disabled": "none",
+    "activity": "activity",
+    "activity_noise": "activity",
+    "activitynoisefilter": "activity",
+    "trail": "trail",
+    "trail_filter": "trail",
+    "stc": "stc",
+    "spatio_temporal_contrast": "stc",
+    "spatiotemporalcontrast": "stc",
+    "anti_flicker": "anti_flicker",
+    "antiflicker": "anti_flicker",
+    "flicker": "anti_flicker",
+}
+
+NOISE_FILTER_DISPLAY_NAMES = {
+    "none": "None",
+    "activity": "Activity",
+    "trail": "Trail",
+    "stc": "STC",
+    "anti_flicker": "AntiFlicker",
+}
+
+
+def normalize_noise_filter_type(filter_type):
+    key = str(filter_type or "none").strip().lower().replace("-", "_").replace(" ", "_")
+    return NOISE_FILTER_ALIASES.get(key, "none")
+
+
+def normalize_roi(roi, src_width, src_height):
+    if roi is None:
+        return None
+
+    try:
+        x, y, width, height = [int(v) for v in roi]
+        src_width = int(src_width)
+        src_height = int(src_height)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if width <= 0 or height <= 0 or src_width <= 0 or src_height <= 0:
+        return None
+
+    # Intersect the requested half-open rectangle with the sensor. An ROI
+    # entirely outside the sensor is invalid; forcing it into a 1-pixel strip
+    # would silently move the user's coordinates to an unrelated edge.
+    x1 = max(0, x)
+    y1 = max(0, y)
+    x2 = min(src_width, x + width)
+    y2 = min(src_height, y + height)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2 - x1, y2 - y1
 
 
 @dataclass(frozen=True)

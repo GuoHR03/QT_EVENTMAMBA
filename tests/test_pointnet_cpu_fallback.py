@@ -130,6 +130,7 @@ def test_later_cuda_failure_retries_identical_feeds_once(runtime):
 
 
 def test_stage_timings_include_cpu_recovery_and_reset_each_prediction(runtime, monkeypatch):
+    monkeypatch.setenv("UI_EVENT_PERFORMANCE", "1")
     model, state = runtime
     predictor = PointNetOnnxEllipsePredictor(model)
     ticks = iter([1.0, 2.0, 2.025, 3.0, 3.005])

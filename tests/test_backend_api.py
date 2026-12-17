@@ -35,9 +35,13 @@ class FakeNetworkThread:
 
 class FakeInference:
     def __init__(self, network_thread):
+        self.state = "running"
         self.network_thread = network_thread
         self.start_calls = []
         self.restart_calls = []
+
+    def is_running(self):
+        return self.network_thread is not None and self.network_thread.isRunning()
 
     def start_backend(self, weights_path, mode, port=5555, host="127.0.0.1"):
         self.start_calls.append((weights_path, mode, port, host))
@@ -85,6 +89,11 @@ class FakeCamera:
     def restart(self, config=None):
         self.restart_calls.append(config)
 
+    filter_retry_pending = False
+
+    def current_config(self):
+        return self.apply_calls[-1] if self.apply_calls else PlaybackConfig()
+
     def apply_config(self, config):
         self.apply_calls.append(config)
         return False
@@ -105,7 +114,6 @@ def _api(camera_size=None):
     api.camera_queue = queue.Queue(maxsize=1)
     api.camera = FakeCamera(size=camera_size)
     api.inference = FakeInference(network_thread)
-    api._pending_camera_network_thread = None
     return api, api.camera, api.inference, network_thread
 
 
@@ -127,6 +135,20 @@ def test_public_state_queries_follow_replaced_services_and_applied_configuration
     assert api.active_model_path == "selected.onnx"
 
 
+def test_session_resumes_real_network_thread_using_service_liveness(monkeypatch):
+    from backend.NetworkThread import NetworkThread
+
+    api, camera, inference, _ = _api()
+    thread = NetworkThread(queue.Queue())
+    inference.network_thread = thread
+    monkeypatch.setattr(inference, "is_running", lambda: True)
+    thread.invalidate_generation()
+    assert api._session_coordinator.resume_network_thread(thread)
+    assert camera.analysis_enabled_calls[-1] is True
+    monkeypatch.setattr(inference, "is_running", lambda: False)
+    assert not api._session_coordinator.resume_network_thread(thread)
+
+
 def test_camera_start_pauses_network_until_real_source_size_is_ready():
     api, camera, _inference, network_thread = _api()
 
@@ -135,7 +157,7 @@ def test_camera_start_pauses_network_until_real_source_size_is_ready():
     assert camera.start_calls == ["playback-config"]
     assert network_thread.invalidate_count == 1
     assert network_thread.resume_count == 0
-    assert api._pending_camera_network_thread is network_thread
+    assert api._session_coordinator.pending_network_thread is network_thread
 
     api._handle_camera_source_ready(320, 240)
 
@@ -146,7 +168,7 @@ def test_camera_start_pauses_network_until_real_source_size_is_ready():
         "prediction_mode": "center",
     }
     assert network_thread.resume_count == 1
-    assert api._pending_camera_network_thread is None
+    assert api._session_coordinator.pending_network_thread is None
 
 
 @pytest.mark.parametrize("path", [None, "selected_ellipse.onnx"])
@@ -169,7 +191,7 @@ def test_camera_transition_failure_resumes_network_and_propagates_error():
 
     assert network_thread.invalidate_count == 1
     assert network_thread.resume_count == 1
-    assert api._pending_camera_network_thread is None
+    assert api._session_coordinator.pending_network_thread is None
 
 
 def test_inference_start_uses_ready_camera_dimensions_before_resuming():
@@ -234,11 +256,31 @@ def test_failed_network_stop_cannot_be_resumed_by_late_source_ready():
     assert camera.analysis_enabled_calls[-1] is False
 
 
+def test_async_network_retry_retains_barrier_and_discards_previous_results():
+    api, camera, inference, thread = _api()
+    callbacks, errors, predictions = [], [], []
+    inference.stop_network_async = callbacks.append
+    api.prediction_signal.connect(lambda result, timestamp: predictions.append(result))
+    api.start_camera(config=PlaybackConfig())
+    generation = thread.generation
+    api.stop_eventmamba_network_async(errors.append)
+    api._handle_network_result("late", 123, generation)
+    assert predictions == []
+    failure = RuntimeError("join timeout")
+    callbacks.pop()(failure)
+    assert api._session_coordinator.pending_network_thread is thread
+    assert not camera.analysis_enabled_calls[-1]
+    api.stop_eventmamba_network_async(errors.append)
+    callbacks.pop()(None)
+    assert api._session_coordinator.pending_network_thread is None
+    assert errors == [failure, None]
+
+
 def test_config_fallback_replaces_full_queue_without_empty_race():
     api, _camera, _inference, _network_thread = _api(camera_size=(320, 240))
     api.camera_queue.put_nowait({"msg_type": "EVENTS"})
 
-    assert api._enqueue_camera_config(network_thread=object())
+    assert api._session_coordinator.enqueue_camera_config()
 
     assert api.camera_queue.get_nowait() == {
         "msg_type": "CONFIG",
@@ -250,12 +292,33 @@ def test_config_fallback_replaces_full_queue_without_empty_race():
 
 def test_current_finished_signal_resumes_network_after_source_open_failure():
     api, _camera, _inference, network_thread = _api()
-    api._pending_camera_network_thread = network_thread
+    api._session_coordinator.pending_network_thread = network_thread
 
     api._handle_camera_finished()
 
     assert network_thread.resume_count == 1
-    assert api._pending_camera_network_thread is None
+    assert api._session_coordinator.pending_network_thread is None
+
+
+@pytest.mark.parametrize("change", [{"fps": 60}, {"palette": "Light"}, {"replay_factor": 2}])
+def test_display_changes_do_not_flush_inference(change):
+    api, camera, _, network = _api(camera_size=(640, 480))
+    config = PlaybackConfig(**change)
+    pending = network.pending_payload = {"msg_type": "CONFIG"}
+    assert not api.update_playback_config(config)
+    assert not api.update_playback_config(config)
+    assert camera.apply_calls == [config]
+    assert camera.analysis_enabled_calls == []
+    assert network.invalidate_count == network.resume_count == 0
+    assert network.pending_payload is pending
+
+
+def test_unchanged_config_retries_failed_filter_with_generation_barrier():
+    api, camera, _, network = _api(camera_size=(640, 480))
+    camera.filter_retry_pending = True
+    assert not api.update_playback_config(camera.current_config())
+    assert len(camera.apply_calls) == 1
+    assert network.invalidate_count == network.resume_count == 1
 
 
 def test_hot_update_reinstalls_config_before_network_resume():

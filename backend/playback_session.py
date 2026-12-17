@@ -1,4 +1,4 @@
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 
 from backend.camera_source_runner import close_camera_source, run_camera_source
 from backend.lifecycle import (
@@ -65,11 +65,13 @@ class PlaybackSession:
                 run_camera_source(self.source, self.context)
                 completed_naturally = not self._stop_requested.is_set()
         finally:
-            self._request_worker_stop(
-                discard_pending=self._stop_requested.is_set() or not completed_naturally,
-            )
-            self._join_worker()
-            close_camera_source(self.source)
+            try:
+                self._request_worker_stop(
+                    discard_pending=self._stop_requested.is_set() or not completed_naturally,
+                )
+                self._join_worker()
+            finally:
+                close_camera_source(self.source)
 
     def stop(self):
         if not self._lifecycle.transition_if(
@@ -107,5 +109,8 @@ class PlaybackSession:
         if not self._worker_started or self.inference_worker is None:
             return
         wait = getattr(self.inference_worker, "wait", None)
-        if callable(wait):
-            wait()
+        if callable(wait) and wait(2000) is False:
+            # Keep a strong reference to the live QThread until native teardown.
+            # Never terminate it while it may be using NumPy buffers.
+            Thread(target=wait, name="InferenceWorkerCleanup", daemon=True).start()
+            raise TimeoutError("Inference worker did not stop within 2000 ms")

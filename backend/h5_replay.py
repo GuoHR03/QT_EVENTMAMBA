@@ -1,7 +1,7 @@
 import numpy as np
 
 from backend.event_processing import EVENT_CD_DTYPE
-from backend.h5_source import _first_existing, _h5_event_time_at
+from backend.h5_source import H5SplitEventDataset, select_h5_event_fields, _h5_event_time_at, validate_h5_event_fields
 from backend.event_replay import run_event_replay_loop
 
 
@@ -37,9 +37,17 @@ def run_h5_replay_loop(
 
 def _event_batches(dataset, current_idx, step, time_key, pol_key, is_running):
     total = len(dataset)
+    previous_time = None
     while is_running() and current_idx < total:
         end_idx = min(current_idx + step, total)
-        events = h5_events_to_event_cd(dataset[current_idx:end_idx], time_key, pol_key)
+        raw_events = dataset[current_idx:end_idx]
+        # Split datasets already validate and convert at their read boundary.
+        events = (raw_events if isinstance(dataset, H5SplitEventDataset)
+                  else h5_events_to_event_cd(raw_events, time_key, pol_key))
+        if len(events):
+            if previous_time is not None and events["t"][0] < previous_time:
+                raise ValueError("H5 event timestamps must be nondecreasing across batches")
+            previous_time = int(events["t"][-1])
         current_idx = end_idx
         yield events
 
@@ -65,26 +73,12 @@ class _FrameCallbackPipeline:
         self.callback(events)
 
 
-def select_h5_event_fields(dtype_names):
-    names = set(dtype_names or ())
-    time_key = _first_existing(names, ("t", "ts", "timestamp"))
-    polarity_key = _first_existing(names, ("p", "pol", "polarity"))
-    missing = []
-    if "x" not in names:
-        missing.append("x")
-    if "y" not in names:
-        missing.append("y")
-    if time_key is None:
-        missing.append("time")
-    if polarity_key is None:
-        missing.append("polarity")
-    if missing:
-        raise ValueError(f"H5 events dataset is missing fields: {', '.join(missing)}")
-    return time_key, polarity_key
-
-
 def h5_events_to_event_cd(raw_events, time_key, polarity_key):
-    events = np.zeros(len(raw_events), dtype=EVENT_CD_DTYPE)
+    validate_h5_event_fields({"x": raw_events["x"], "y": raw_events["y"],
+                              "t": raw_events[time_key], "p": raw_events[polarity_key]})
+    if raw_events.dtype == EVENT_CD_DTYPE:
+        return raw_events
+    events = np.empty(len(raw_events), dtype=EVENT_CD_DTYPE)
     events["x"] = raw_events["x"]
     events["y"] = raw_events["y"]
     events["p"] = raw_events[polarity_key]

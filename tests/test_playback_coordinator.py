@@ -6,12 +6,26 @@ import pytest
 
 from backend.event_source import SourceMetadata
 from backend.playback_config import PlaybackConfig, PlaybackConfigController
-from backend.playback_coordinator import PlaybackCoordinator
+from backend.playback_coordinator import PlaybackCoordinator, _discard_queue_items
 from backend.renderer_factory import MetavisionFrameRenderer
 from backend.event_frame_renderer import EventFrameRenderer
 from backend.noise_filter import NoiseFilterPipeline
 from app.controller import AppController
 from app.settings import AppSettings
+
+
+def test_only_independently_owned_frames_bypass_the_qt_copy():
+    frames = []
+    coordinator = PlaybackCoordinator(frame_callback=lambda frame, ts: frames.append(frame))
+    buffer = [1, 2, 3]
+    coordinator.renderer = FakeRenderer()
+    coordinator._on_source_frame(1, buffer)
+    buffer[0] = 4
+    assert frames[0] == [1, 2, 3]
+
+    coordinator.renderer = EventFrameRenderer(3, 1)
+    coordinator._on_source_frame(2, buffer)
+    assert frames[1] is buffer
 
 
 class FakeRenderer:
@@ -91,7 +105,7 @@ class FakeWorker:
     def stop(self, discard_pending=True):
         self.stop_modes.append(discard_pending)
 
-    def wait(self):
+    def wait(self, timeout_ms=None):
         self.wait_count += 1
 
 
@@ -289,6 +303,37 @@ def test_analysis_gate_discards_queued_data_and_rejects_inflight_after_reenable(
     assert target_queue.get_nowait()["timestamp"] == 3
 
 
+class _RefillingQueue:
+    """Queue double that refills itself between draining and reinsertion."""
+
+    def __init__(self):
+        self.items = [{"msg_type": "CONFIG"}, {"msg_type": "EVENTS", "timestamp": 1}]
+        self.reject_puts = 1
+
+    def get_nowait(self):
+        if not self.items:
+            raise queue.Empty
+        return self.items.pop(0)
+
+    def put_nowait(self, item):
+        if self.reject_puts:
+            self.reject_puts -= 1
+            self.items.append({"msg_type": "EVENTS", "timestamp": 99})
+            raise queue.Full
+        self.items.append(item)
+
+
+def test_discard_queue_items_keeps_control_message_when_queue_refills():
+    target_queue = _RefillingQueue()
+
+    _discard_queue_items(
+        target_queue,
+        preserve=lambda item: isinstance(item, dict) and item.get("msg_type") == "CONFIG",
+    )
+
+    assert target_queue.items == [{"msg_type": "CONFIG"}]
+
+
 @pytest.mark.parametrize("stage", ["display", "roi_reset", "noise_constructor", "noise_output"])
 def test_combined_update_restores_actual_components_on_each_failure_then_retries(monkeypatch, stage):
     factories = []
@@ -416,3 +461,15 @@ def test_failed_multi_step_update_does_not_expose_intermediate_generator():
     assert not updater.is_alive() and not observer.is_alive()
     assert errors == ["reset failed"]
     assert seen == [previous]
+
+
+def test_payload_publisher_reports_config_backpressure():
+    from backend.event_processing import LatestQueue
+
+    target = LatestQueue(1)
+    coordinator = PlaybackCoordinator(target_queue=target, analysis_enabled=True)
+    config = {"msg_type": "CONFIG"}
+    target.put_nowait(config)
+    assert not coordinator._publish_inference_payload({"msg_type": "EVENTS"}, None)
+    assert target.get_nowait() is config
+    assert coordinator._publish_inference_payload({"msg_type": "EVENTS"}, None)

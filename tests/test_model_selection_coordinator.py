@@ -141,6 +141,8 @@ def test_selection_cannot_change_model_during_inference_or_worker_operation(sele
     assert controller.weights_path == "center.onnx"
     assert controller.mode == "center"
     assert displayed == []
+    # The dropdown must show the applied model, not the rejected one.
+    assert combo.currentIndex() == 1
 
 
 def test_missing_mode_clears_model_and_restores_prior_signal_blocking(selection):

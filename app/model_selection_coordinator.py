@@ -62,6 +62,7 @@ class ModelSelectionCoordinator:
     def select(self, index: int) -> None:
         ports = self.ports
         if ports.controller.is_inference_running() or ports.operation_busy():
+            self._restore_selection_silently()
             return
         model = ports.combo.itemData(index)
         if not model:
@@ -71,6 +72,20 @@ class ModelSelectionCoordinator:
         self._remember_and_display(model)
         ports.set_selected_mode(model["mode"])
         ports.controller.apply_prediction_mode(model["mode"])
+
+    def _restore_selection_silently(self) -> None:
+        """Show the applied model again after a rejected selection."""
+        combo = self.ports.combo
+        applied = self.ports.controller.weights_path
+        target = 0
+        if applied:
+            for index in range(1, combo.count()):
+                data = combo.itemData(index)
+                if isinstance(data, dict) and data.get("path") == applied:
+                    target = index
+                    break
+        with self._blocked_combo():
+            combo.setCurrentIndex(target)
 
     def sync_selected_model(self) -> None:
         ports = self.ports

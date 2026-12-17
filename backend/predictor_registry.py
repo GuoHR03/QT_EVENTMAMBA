@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
@@ -6,7 +7,7 @@ class PredictorSpec:
     """Describe how one prediction mode constructs its runtime predictor."""
 
     mode: str
-    factory: object
+    factory: Callable[[Any, Any], Any]
 
     def __post_init__(self):
         mode = str(self.mode or "").strip().lower()

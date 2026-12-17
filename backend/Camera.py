@@ -1,4 +1,5 @@
 import logging
+import time
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -30,6 +31,8 @@ class CameraThread(QThread):
         analysis_enabled=False,
     ):
         super().__init__()
+        self._next_progress_at = 0.0
+        self._pending_progress = None
         self.coordinator = PlaybackCoordinator(
             config_controller=config_controller,
             target_queue=target_queue,
@@ -40,13 +43,26 @@ class CameraThread(QThread):
             analysis_enabled=analysis_enabled,
             frame_callback=self.image_signal.emit,
             status_callback=self.status_signal.emit,
-            progress_callback=self.progress_signal.emit,
+            progress_callback=self._publish_progress,
             source_ready_callback=self.source_ready_signal.emit,
         )
+
+    def _publish_progress(self, current, total):
+        # Limit queued UI work in wall time, independent of playback speed.
+        now = time.monotonic()
+        if now < self._next_progress_at and not (total and current == total):
+            self._pending_progress = (current, total)
+            return
+        self._pending_progress = None
+        self._next_progress_at = now + 1 / 15
+        self.progress_signal.emit(current, total)
 
     def run(self):
         try:
             self.coordinator.run()
+            if self._pending_progress is not None:
+                self.progress_signal.emit(*self._pending_progress)
+                self._pending_progress = None
         except Exception as exc:
             logging.getLogger(__name__).exception("Camera playback failed")
             self.error_signal.emit(str(exc) or type(exc).__name__)
@@ -55,6 +71,10 @@ class CameraThread(QThread):
 
     def stop(self):
         self.coordinator.stop()
+
+    @property
+    def filter_retry_pending(self):
+        return self.coordinator.noise_filter.needs_retry
 
     def update_config(self, config):
         return self.coordinator.update_config(config)

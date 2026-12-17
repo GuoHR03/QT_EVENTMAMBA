@@ -1,3 +1,10 @@
+import os
+
+
+def performance_enabled():
+    return os.getenv("UI_EVENT_PERFORMANCE") == "1"
+
+
 DEFAULT_FPS = 30
 DEFAULT_NN_INTERVAL_MS = 20
 DEFAULT_NOISE_FILTER_THRESHOLD_US = 10000

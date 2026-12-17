@@ -1,6 +1,6 @@
 """Narrow controller interfaces consumed by UI coordinators."""
 
-from typing import Optional, Protocol, Tuple
+from typing import Callable, Optional, Protocol, Tuple
 
 
 Roi = Optional[Tuple[int, int, int, int]]
@@ -57,7 +57,10 @@ class CameraController(SourceController, Protocol):
     def set_input_file(self, file_path: str,
                        restart_if_running: bool = False) -> bool: ...
 
-    def seek_playback(self, seek_fraction: float) -> None: ...
+    def stop_camera_async(self, completed: Callable[[Optional[Exception]], None],
+                          preserve_error: bool = False) -> None: ...
+
+    def resume_playback_at(self, seek_fraction: float) -> None: ...
 
 
 class SettingsController(CameraController, Protocol):

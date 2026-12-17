@@ -14,6 +14,8 @@ $PipTempRoot = Join-Path $VenvDirectory ".pip-tmp"
 $RequirementsFile = Join-Path $ProjectRoot "requirements\dev.txt"
 $ContractValidator = Join-Path $ProjectRoot "tools\validate_runtime_contract.py"
 
+. (Join-Path $PSScriptRoot "common.ps1")
+
 function Resolve-PythonExecutable {
     param([string]$Candidate)
 
@@ -22,20 +24,6 @@ function Resolve-PythonExecutable {
     }
     $command = Get-Command $Candidate -ErrorAction Stop
     return $command.Source
-}
-
-function Invoke-Checked {
-    param(
-        [string]$Label,
-        [string]$Executable,
-        [string[]]$Arguments
-    )
-
-    Write-Host "==> $Label"
-    & $Executable @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Label failed with exit code $LASTEXITCODE"
-    }
 }
 
 $BasePython = Resolve-PythonExecutable $Python

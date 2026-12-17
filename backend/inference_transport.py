@@ -1,6 +1,6 @@
 """Qt/ZMQ transport construction kept outside inference lifecycle policy."""
 
-from backend.qt_thread_wait import wait_for_thread
+from backend.qt_thread_wait import request_thread_stop, wait_for_thread
 
 
 def create_network_thread(
@@ -25,23 +25,23 @@ def create_network_thread(
     return thread
 
 
-def stop_network_thread(thread):
-    if thread is None:
-        return True
-    thread.stop()
-    request_interruption = getattr(thread, "requestInterruption", None)
-    if callable(request_interruption):
-        request_interruption()
-    stop_timeout_ms = max(
-        1,
-        int(getattr(thread, "cooperative_stop_timeout_ms", 2500)),
-    )
-    if thread.isRunning():
-        wait_for_thread(thread, stop_timeout_ms)
-    if thread.isRunning():
+def request_network_stop(thread):
+    return request_thread_stop(thread, 2500)
+
+
+def finish_network_stop(thread, joined):
+    if not joined:
         raise RuntimeError(
             "Inference network thread did not stop cooperatively; "
             "the live handle was retained for a safe retry"
         )
     thread.deleteLater()
+
+
+def stop_network_thread(thread):
+    if thread is None:
+        return True
+    timeout_ms = request_network_stop(thread)
+    # isRunning() can turn false before native thread cleanup completes.
+    finish_network_stop(thread, wait_for_thread(thread, timeout_ms))
     return True

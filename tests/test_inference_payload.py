@@ -26,6 +26,7 @@ def test_inference_payload_processor_builds_one_payload_per_pre_sliced_window():
 
     assert target_queue.get_nowait() is payload
     assert payload["msg_type"] == "EVENTS"
+    assert LOCAL_TIMING_CONTEXT not in payload
     assert payload["timestamp"] == 19999
     assert payload["data"].shape == (1024, 3)
 
@@ -82,6 +83,7 @@ def test_inference_window_uses_bound_roi_instead_of_new_runtime_roi():
 
 
 def test_inference_payload_preserves_local_window_and_build_timing(monkeypatch):
+    monkeypatch.setenv("UI_EVENT_PERFORMANCE", "1")
     events = np.zeros(1024, dtype=EVENT_CD_DTYPE)
     events["x"] = 20
     events["y"] = 20
@@ -108,7 +110,8 @@ def test_inference_payload_preserves_local_window_and_build_timing(monkeypatch):
 
 def test_inference_payload_publisher_can_reject_stale_generation():
     events = np.zeros(1024, dtype=EVENT_CD_DTYPE)
-    events["x"] = 10
+    # Inside the default crop so this test reaches the publisher.
+    events["x"] = 120
     events["y"] = 10
     events["p"] = 1
     events["t"] = np.arange(1024)
@@ -121,6 +124,23 @@ def test_inference_payload_publisher_can_reject_stale_generation():
     )
 
     assert processor.process(InferenceWindow(events, None, 0)) is None
+    assert processor.target_queue.empty()
+
+
+def test_seeded_window_is_independent_of_prior_sampling(monkeypatch):
+    monkeypatch.setenv("UI_EVENT_SAMPLE_SEED", "42")
+    processor = InferencePayloadProcessor(640, 480, queue.Queue(), lambda: True)
+    events = np.zeros(2048, dtype=EVENT_CD_DTYPE)
+    events["x"] = 120
+    events["t"] = 2**40 + np.arange(len(events))
+    assert processor.process(events[:50]) is None
+    assert processor.target_queue.empty()
+    first = processor.process(events)["data"]
+    processor.process(events[:-1])
+    np.testing.assert_array_equal(first, processor.process(events)["data"])
+    monkeypatch.setenv("UI_EVENT_SAMPLE_SEED", "43")
+    other = InferencePayloadProcessor(640, 480, queue.Queue(), lambda: True)
+    assert not np.array_equal(first, other.process(events)["data"])
 
 
 def test_disabled_processor_returns_before_touching_event_data(monkeypatch):

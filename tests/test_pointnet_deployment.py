@@ -9,11 +9,18 @@ import pytest
 from backend.ellipse_decoder import decode_ellipse_vsa
 from backend.pointnet_predictors import PointNetOnnxEllipsePredictor, validate_deployment
 from backend.pointnet_sampling import pointnet_fps_inputs
+from backend.pointnet_specs import MODELS, catalog_entry
 from backend.windows_onnx_predictor import WindowsOnnxPredictorRuntime
 from backend.inference_backend_runtime import build_windows_launch
 from tools.validate_pointnet_artifacts import validate_pointnet_model
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_committed_catalog_matches_pointnet_specs():
+    catalog = json.loads((ROOT / "artifacts/pointnet_models.json").read_text(encoding="utf-8"))
+    assert catalog["schema_version"] == 1
+    assert catalog["models"] == [catalog_entry(name) for name in MODELS]
 
 
 def test_all_deployed_architectures_have_matching_self_contained_contracts():

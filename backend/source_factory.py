@@ -134,7 +134,7 @@ def create_metavision_source(
     end_time_us = 0
     seek_time_us = 0
     if input_path:
-        end_time_us = raw_duration_from_sidecar(input_path) or int(duration_hint_us or 0)
+        end_time_us = int(duration_hint_us or 0) or raw_duration_from_sidecar(input_path)
         seek_metadata = SourceMetadata(
             source_type=SOURCE_METAVISION,
             width=DEFAULT_SENSOR_WIDTH,

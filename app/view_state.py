@@ -105,9 +105,7 @@ class MainViewState:
         self._set_status("model", "推理错误", "danger")
 
     def _set_model_catalog_enabled(self, enabled):
-        combo = getattr(self.view, "deployed_model_combo", None)
-        if combo is not None:
-            combo.setEnabled(enabled)
+        self.view.deployed_model_combo.setEnabled(enabled)
 
     def set_live_camera(self):
         self.view.input_file_label.setText("实时相机")
@@ -120,33 +118,19 @@ class MainViewState:
         self._set_source_status(file_path)
 
     def _set_source_status(self, file_path):
-        set_source_status = getattr(self.view, "set_source_status", None)
-        if callable(set_source_status):
-            set_source_status(file_path)
+        self.view.set_source_status(file_path)
 
     def set_weight_file(self, file_path):
-        set_weight_file_display_path = getattr(
-            self.view,
-            "set_weight_file_display_path",
-            None,
-        )
-        if callable(set_weight_file_display_path):
-            set_weight_file_display_path(file_path)
-            return
-        self.view.weight_path_label.setText(os.path.basename(file_path))
-        self.view.weight_path_label.setToolTip(file_path)
+        self.view.set_weight_file_display_path(file_path)
 
     def _set_status(self, target, text, state):
-        setter = getattr(self.view, "set_runtime_status", None)
-        if callable(setter):
-            setter(target, text, state)
+        self.view.set_runtime_status(target, text, state)
 
     @staticmethod
     def _set_button_role(button, role):
-        button.setProperty("buttonRole", role)
-        style = getattr(button, "style", None)
-        if not callable(style):
+        if button.property("buttonRole") == role:
             return
-        widget_style = style()
+        button.setProperty("buttonRole", role)
+        widget_style = button.style()
         widget_style.unpolish(button)
         widget_style.polish(button)

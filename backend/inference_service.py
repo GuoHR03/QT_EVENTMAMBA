@@ -18,7 +18,13 @@ from backend.lifecycle import (
     LifecycleStateMachine,
 )
 from backend.inference_runtime import default_backend_log_path, runtime_root_dir, to_wsl_path
-from backend.inference_transport import create_network_thread, stop_network_thread
+from backend.inference_transport import (
+    create_network_thread,
+    finish_network_stop,
+    request_network_stop,
+    stop_network_thread,
+)
+from backend.qt_thread_wait import defer_stop_completion, wait_for_thread_async
 from backend.model_contract import is_supported_model_mode
 from backend.settings import (
     DEFAULT_INFERENCE_HOST,
@@ -213,48 +219,49 @@ class InferenceService:
             except Exception as exc:
                 self._set_state(STATE_ERROR, str(exc))
                 raise
-            if not self.backend_process.is_running():
-                with self._state_lock:
-                    self._backend_ready = False
-                self._clear_start_cancellation()
-                self._set_state(STATE_STOPPED)
+            self._reset_stopped_backend_state()
             return True
 
     def stop_network_async(self, completed):
         """Stop the UI-owned transport without entering a nested event loop."""
-        from PyQt6.QtCore import QTimer
-        from backend.qt_thread_join import AsyncThreadJoin
-        if getattr(self, "_network_join", None) is not None:
+        if self._network_join is not None:
             raise RuntimeError("Network stop is still in progress")
         self._startup_cancelled.set()
-        thread = self.network_thread
+        with self._state_lock:
+            thread = self.network_thread
         if thread is None:
-            QTimer.singleShot(0, lambda: completed(None))
+            self._reset_stopped_backend_state()
+            defer_stop_completion(completed)
             return
         self._set_state(STATE_STOPPING)
-        thread.stop()
-        thread.requestInterruption()
 
         def joined(success):
             self._network_join = None
             error = None
             try:
-                if not success:
-                    raise RuntimeError("Inference network thread did not stop cooperatively; live handle retained")
-                thread.deleteLater()
-                with self._state_lock:
-                    self.network_thread = None
-                if not self.backend_process.is_running():
-                    self._backend_ready = False
-                    self._clear_start_cancellation()
-                    self._set_state(STATE_STOPPED)
+                finish_network_stop(thread, success)
+                self._clear_network_thread(thread)
+                self._reset_stopped_backend_state()
             except Exception as exc:
                 error = exc
                 self._set_state(STATE_ERROR, str(exc))
             completed(error)
 
-        self._network_join = AsyncThreadJoin(
-            thread, getattr(thread, "cooperative_stop_timeout_ms", 2500), joined)
+        try:
+            timeout_ms = request_network_stop(thread)
+            self._network_join = wait_for_thread_async(thread, timeout_ms, joined)
+        except Exception as exc:
+            self._set_state(STATE_ERROR, str(exc))
+            raise
+
+    def _reset_stopped_backend_state(self):
+        with self._state_lock:
+            # An in-flight launch still needs to observe the stop request.
+            if self._backend_operation is not None or self.backend_process.is_running():
+                return
+            self._backend_ready = False
+            self._clear_start_cancellation()
+            self._set_state(STATE_STOPPED)
 
     def stop_backend(self):
         """Stop the backend process without touching NetworkThread."""
@@ -426,7 +433,7 @@ class InferenceService:
         self._instance_nonce = None
 
     def _stop_network_locked(self):
-        if getattr(self, "_network_join", None) is not None:
+        if self._network_join is not None:
             raise RuntimeError("Network stop is still in progress")
         with self._state_lock:
             thread = self.network_thread
@@ -436,10 +443,13 @@ class InferenceService:
         # The helper raises before deleteLater when termination fails, so the
         # live handle remains reachable for a later stop retry.
         stop_network_thread(thread)
+        self._clear_network_thread(thread)
+        return True
+
+    def _clear_network_thread(self, thread):
         with self._state_lock:
             if self.network_thread is thread:
                 self.network_thread = None
-        return True
 
     def _abort_backend_operation_locked(self, error):
         cleanup_error = None

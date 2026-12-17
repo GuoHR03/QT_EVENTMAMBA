@@ -101,6 +101,7 @@ class Aedat4Source(EventSource):
     def run(self, context, event_pipeline):
         run_aedat4_replay_loop(
             reader=self.reader,
+            seek_end_us=self.end_time_us if self.seek_time_us > self.start_time_us else None,
             event_pipeline=event_pipeline,
             fps=context.fps,
             is_running=context.is_running,

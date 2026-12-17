@@ -1,6 +1,6 @@
 import math
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 
 
@@ -20,6 +20,9 @@ class PerformanceSnapshot:
     model_p95_ms: float = 0.0
     decode_p95_ms: float = 0.0
     window_wait_p95_ms: float = 0.0
+    overlay_count: int = 0
+    overlay_p95_ms: float = 0.0
+    overlay_p99_ms: float = 0.0
 
     @property
     def has_activity(self):
@@ -39,7 +42,9 @@ class PerformanceSnapshot:
             f"sampling p95={self.sampling_p95_ms:.2f} ms, "
             f"model p95={self.model_p95_ms:.2f} ms, "
             f"decode p95={self.decode_p95_ms:.2f} ms, "
-            f"end-to-end p95={self.end_to_end_p95_ms:.2f} ms"
+            f"end-to-end p95={self.end_to_end_p95_ms:.2f} ms, "
+            f"first overlay n={self.overlay_count} "
+            f"p95={self.overlay_p95_ms:.2f} ms p99={self.overlay_p99_ms:.2f} ms"
         )
 
 
@@ -53,6 +58,9 @@ class PerformanceMetrics:
         self._frame_times = deque(maxlen=max_samples)
         self._prediction_times = deque(maxlen=max_samples)
         self._display_samples = deque(maxlen=max_samples)
+        self._pending_overlays = OrderedDict()
+        self._overlay_samples = deque(maxlen=max_samples)
+        self.overlay_total = 0
         self._latency_samples = {
             name: deque(maxlen=max_samples)
             for name in (
@@ -87,6 +95,22 @@ class PerformanceMetrics:
                 ):
                     samples.append((now, float(value)))
 
+    def track_overlay(self, prediction, ready_at):
+        if type(ready_at) is not float or not math.isfinite(ready_at):
+            return
+        # Keep identity distinct for equal predictions and repeated replay timestamps.
+        self._pending_overlays[id(prediction)] = (prediction, ready_at)
+        if len(self._pending_overlays) > 256:
+            self._pending_overlays.popitem(last=False)
+
+    def record_overlay(self, prediction):
+        pending = self._pending_overlays.pop(id(prediction), None)
+        if pending is not None:
+            now = self._clock()
+            if now >= pending[1]:
+                self.overlay_total += 1
+                self._overlay_samples.append((now, (now - pending[1]) * 1000.0))
+
     def snapshot(self, now=None):
         now = self._clock() if now is None else float(now)
         cutoff = now - self.window_s
@@ -99,6 +123,9 @@ class PerformanceMetrics:
                 samples.popleft()
         elapsed = max(0.001, min(self.window_s, now - self._started_at))
         durations = [sample[1] for sample in self._display_samples]
+        while self._overlay_samples and self._overlay_samples[0][0] < cutoff:
+            self._overlay_samples.popleft()
+        overlays = [value for _, value in self._overlay_samples]
         latency_p95 = {
             name: _percentile([sample[1] for sample in samples], 95.0)
             for name, samples in self._latency_samples.items()
@@ -118,6 +145,9 @@ class PerformanceMetrics:
             model_p95_ms=latency_p95["model"],
             decode_p95_ms=latency_p95["decode"],
             window_wait_p95_ms=latency_p95["window_wait"],
+            overlay_count=len(overlays),
+            overlay_p95_ms=_percentile(overlays, 95.0),
+            overlay_p99_ms=_percentile(overlays, 99.0),
         )
 
 

@@ -359,6 +359,52 @@ def test_h5_real_file_paces_windows_and_reads_each_row_once(tmp_path, fps, step,
     assert clock[0] == pytest.approx(.6)
 
 
+def test_display_only_skips_inference_deadlines_and_joins_fragments_once(monkeypatch):
+    events = np.zeros(1000, dtype=EVENT_CD_DTYPE)
+    events["t"] = np.arange(1000) * 100
+    frames, progress, joins = [], [], []
+    windows = queue.Queue()
+    clock = [0.0]
+    pipeline = playback_pipeline(frames, windows, analysis_enabled=lambda: False)
+    concat = np.concatenate
+
+    def track(parts):
+        joins.append(len(parts))
+        return concat(parts)
+
+    monkeypatch.setattr(np, "concatenate", track)
+    run_h5_replay_loop(events, events.dtype.names, 30, lambda: True,
+        pipeline.process_events, lambda: clock[0], lambda s: clock.__setitem__(0, clock[0] + s),
+        step=10, event_pipeline=pipeline, progress_callback=progress.append)
+    assert progress == [33333, 66666, 99900]
+    assert windows.empty()
+    assert len(joins) == len(frames) == 3
+    np.testing.assert_array_equal(concat(frames), events)
+
+
+def test_inference_can_start_and_stop_mid_replay_without_changing_display():
+    events = np.zeros(2000, dtype=EVENT_CD_DTYPE)
+    events["t"] = np.arange(2000) * 100
+    frames, progress = [], []
+    windows = queue.Queue()
+    active = [False]
+    clock = [0.0]
+    pipeline = playback_pipeline(frames, windows, analysis_enabled=lambda: active[0])
+
+    def advance(stamp):
+        progress.append(stamp)
+        active[0] = 50000 <= stamp < 100000
+
+    run_h5_replay_loop(events, events.dtype.names, 20, lambda: True,
+        pipeline.process_events, lambda: clock[0], lambda s: clock.__setitem__(0, clock[0] + s),
+        step=73, event_pipeline=pipeline, progress_callback=advance)
+    assert progress == [50000, 70000, 90000, 100000, 150000, 199900]
+    np.testing.assert_array_equal(windows.get_nowait(), events[500:700])
+    np.testing.assert_array_equal(windows.get_nowait(), events[700:900])
+    assert windows.empty()
+    np.testing.assert_array_equal(np.concatenate(frames), events)
+
+
 def test_h5_stop_during_first_wait_emits_no_future_data():
     frames, progress = [], []
     running = [True]
@@ -419,3 +465,41 @@ def test_h5_short_tail_and_empty_file_have_no_extra_frame_delay():
     assert clock[0] == pytest.approx(.01)
     assert len(frames) == 1
     assert np.array_equal(frames[0], events)
+
+
+def test_replay_rejects_timestamp_reversal_between_batches():
+    from backend.h5_replay import _event_batches
+    events = np.zeros(4, dtype=EVENT_CD_DTYPE)
+    events["t"] = [100, 200, 150, 300]
+    batches = _event_batches(events, 0, 2, "t", "p", lambda: True)
+    next(batches)
+    with pytest.raises(ValueError, match="across batches"):
+        next(batches)
+
+
+def test_split_replay_validates_once_and_returns_converted_batch(monkeypatch):
+    from backend.h5_source import H5SplitEventDataset
+    from backend import h5_source, h5_replay
+    fields = {"x": np.array([1, 2]), "y": np.array([3, 4]),
+              "t": np.array([100, 200]), "p": np.array([1, 0])}
+    dataset = H5SplitEventDataset(fields)
+    original = h5_source.validate_h5_event_fields
+    calls = []
+    def validate(values):
+        calls.append(values)
+        original(values)
+    monkeypatch.setattr(h5_source, "validate_h5_event_fields", validate)
+    monkeypatch.setattr(h5_replay, "validate_h5_event_fields", validate)
+    batches = list(h5_replay._event_batches(dataset, 0, 5000, "t", "p", lambda: True))
+    assert len(calls) == 1
+    assert batches[0].tolist() == [(1, 3, 1, 100), (2, 4, 0, 200)]
+
+
+def test_standard_h5_batch_is_validated_without_copy():
+    from backend.h5_replay import h5_events_to_event_cd
+    events = np.zeros(3, dtype=EVENT_CD_DTYPE)
+    events["t"] = [1, 2, 3]
+    assert h5_events_to_event_cd(events, "t", "p") is events
+    events["p"][0] = 9
+    with pytest.raises(ValueError, match="invalid"):
+        h5_events_to_event_cd(events, "t", "p")

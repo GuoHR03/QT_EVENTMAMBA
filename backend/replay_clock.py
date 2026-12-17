@@ -1,7 +1,32 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
+import logging
+import sys
 
 from backend.settings import DEFAULT_FPS
 from backend.replay_speed import normalize_replay_factor
+
+
+@contextmanager
+def replay_timer_resolution(file_playback, timer=None):
+    """Request finer Windows waits only for the lifetime of file playback."""
+    if not file_playback or (timer is None and sys.platform != "win32"):
+        yield
+        return
+    try:
+        if timer is None:
+            import ctypes
+            timer = ctypes.windll.winmm
+        active = timer.timeBeginPeriod(1) == 0
+    except (AttributeError, OSError):
+        active = False
+    if not active:
+        logging.getLogger(__name__).warning("Using default Windows replay timer resolution")
+    try:
+        yield
+    finally:
+        if active:
+            timer.timeEndPeriod(1)
 
 
 def normalize_fps(fps, default_fps=DEFAULT_FPS):

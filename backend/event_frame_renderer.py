@@ -9,6 +9,8 @@ from backend.palettes import aedat4_rgb_palette
 class EventFrameRenderer(FrameRenderer):
     """Render CD events into a BGR image using palette colors."""
 
+    transfers_frame_ownership = True
+
     def __init__(self, width, height, palette_type="Dark", frame_callback=None):
         self.width = int(width)
         self.height = int(height)
@@ -33,12 +35,13 @@ class EventFrameRenderer(FrameRenderer):
         x = np.asarray(events["x"], dtype=np.int64)
         y = np.asarray(events["y"], dtype=np.int64)
         valid = (x >= 0) & (x < self.width) & (y >= 0) & (y < self.height)
-        if not np.any(valid):
-            return
-
-        x = x[valid]
-        y = y[valid]
-        polarity = np.asarray(events["p"])[valid]
+        polarity = np.asarray(events["p"])
+        if not valid.all():
+            if not valid.any():
+                return
+            x = x[valid]
+            y = y[valid]
+            polarity = polarity[valid]
         keep = _last_event_per_pixel(x, y, self.width)
         x = x[keep]
         y = y[keep]

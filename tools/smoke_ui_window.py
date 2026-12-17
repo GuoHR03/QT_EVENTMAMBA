@@ -132,12 +132,12 @@ def check_wsl_model_selection(application, directory):
 
 
 def check_inference_feedback(window):
-    before = window.performance_metrics.snapshot().prediction_count
+    before = window.predictions.buffer.copy()
     execution = {"provider": "CPUExecutionProvider", "fallback_reason": "simulated CUDA failure"}
     window.inference_results.handle({"msg_type": "STATUS", "message": "configured",
                                      "execution": execution}, 0)
     window.inference_results.handle({"msg_type": "ERROR", "message": "simulated request error"}, 0)
-    if window.performance_metrics.snapshot().prediction_count != before:
+    if window.predictions.buffer != before:
         raise RuntimeError("Status and error responses must not count as predictions")
     if window.execution_status_label.text() != "执行设备：CPU":
         raise RuntimeError("Configuration must display the active execution device")
@@ -145,8 +145,8 @@ def check_inference_feedback(window):
         raise RuntimeError("CPU fallback reason must be visible in the device tooltip")
     window.inference_results.handle({"msg_type": "PREDICTION", "mode": "center",
                                      "values": [.2, .3], "execution": execution}, 100)
-    if window.performance_metrics.snapshot().prediction_count != before + 1:
-        raise RuntimeError("A valid prediction must count exactly once")
+    if window.predictions.match_frame(100) is None:
+        raise RuntimeError("A valid prediction must be available for display")
     window.view_state.set_model_starting()
     if window.execution_status_label.text() != "执行设备：待确认" or window.execution_status_label.toolTip():
         raise RuntimeError("Restart must clear the previous execution device and fallback reason")
@@ -154,14 +154,66 @@ def check_inference_feedback(window):
     window.predictions.clear()
 
 
+def check_prediction_visibility(window):
+    import numpy as np
+
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QImage, QPixmap
+    from app.prediction_overlay import draw_prediction
+
+    toggle = window.prediction_checkbox
+    if not toggle.isChecked() or toggle.shortcut().isEmpty():
+        raise RuntimeError("Prediction display must start enabled with a shortcut")
+
+    def render(timestamp):
+        window.viewport_presenter.display_image(np.zeros((240, 320, 3), np.uint8), timestamp)
+        return window.camera_image_label.pixmap().toImage()
+
+    blank = render(0)
+    with patch.object(window.ini30_ground_truth, "draw") as ground_truth:
+        for mode, values in (("center", [.5, .5]), ("ellipse", [.5, .5, .2, .1, 0.0])):
+            window.predictions.clear()
+            window.predictions.add_result({"msg_type": "PREDICTION", "values": values}, 100, mode)
+            visible = render(100)
+            # Compare the displayed pixels to painting on the source image,
+            # including grayscale conversion and aspect-preserving scaling.
+            for shape, fmt in (((240, 320, 3), QImage.Format.Format_BGR888),
+                               ((240, 320), QImage.Format.Format_Grayscale8),
+                               ((240, 320, 1), QImage.Format.Format_Grayscale8)):
+                frame = np.full(shape, 80, np.uint8)
+                if fmt == QImage.Format.Format_BGR888:
+                    frame[:, :, 0] = 155
+                source = frame.copy()
+                reference = QImage(source.data, 320, 240, source.strides[0], fmt)
+                draw_prediction(reference, window.predictions.match_frame(100),
+                                320, 240, window.viewport_presenter.ports.settings.roi)
+                expected = QPixmap.fromImage(reference).scaled(
+                    window.camera_image_label.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.FastTransformation)
+                window.viewport_presenter.display_image(frame, 100)
+                if window.camera_image_label.pixmap().toImage() != expected.toImage():
+                    raise RuntimeError(f"Changed {mode} overlay pixels for {fmt}")
+            toggle.click()
+            ground_truth.reset_mock()
+            if visible == blank or render(101) != blank:
+                raise RuntimeError(f"Prediction visibility failed for {mode}")
+            ground_truth.assert_called_once()
+            toggle.click()
+            if render(102) != visible:
+                raise RuntimeError(f"Could not restore {mode} prediction")
+    window.predictions.clear()
+    window.viewport_presenter.reset_frame_size()
+    window.camera_image_label.clear()
+
+
 def wait_camera_transition(window):
     from PyQt6.QtCore import QEventLoop, QTimer
-    if not window._camera_action_busy:
+    if not window.camera_ui.busy:
         return
     loop = QEventLoop()
     poll = QTimer()
     poll.setInterval(5)
-    poll.timeout.connect(lambda: loop.quit() if not window._camera_action_busy else None)
+    poll.timeout.connect(lambda: loop.quit() if not window.camera_ui.busy else None)
     deadline = QTimer()
     deadline.setSingleShot(True)
     deadline.timeout.connect(loop.quit)
@@ -170,7 +222,7 @@ def wait_camera_transition(window):
     loop.exec()
     poll.stop()
     deadline.stop()
-    if window._camera_action_busy:
+    if window.camera_ui.busy:
         raise RuntimeError("Camera transition did not complete")
 
 
@@ -198,6 +250,7 @@ def run_smoke_test(timeout_ms=15000):
         preference_store=PreferenceStore(preference_settings),
     )
     check_inference_feedback(window)
+    check_prediction_visibility(window)
     check_wsl_model_selection(application, preference_directory.name)
     check_catalog_recovery(application, preference_directory.name)
     if window.controller.inference_runtime_kind == "windows":

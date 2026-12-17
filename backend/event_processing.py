@@ -3,40 +3,26 @@ import queue
 import numpy as np
 
 from backend.model_contract import EVENT_POINT_COUNT
+# Retain the original import paths for callers of the event processing API.
+from backend.playback_config import (
+    NOISE_FILTER_ALIASES as NOISE_FILTER_ALIASES,
+    NOISE_FILTER_DISPLAY_NAMES as NOISE_FILTER_DISPLAY_NAMES,
+    normalize_noise_filter_type as normalize_noise_filter_type,
+    normalize_roi as normalize_roi,
+)
+from backend.inference_worker_control import INFERENCE_STOP_SIGNAL
 
 
 EVENT_CD_DTYPE = np.dtype([("x", "<u2"), ("y", "<u2"), ("p", "i1"), ("t", "<i8")])
 
-NOISE_FILTER_ALIASES = {
-    "": "none",
-    "none": "none",
-    "off": "none",
-    "disabled": "none",
-    "activity": "activity",
-    "activity_noise": "activity",
-    "activitynoisefilter": "activity",
-    "trail": "trail",
-    "trail_filter": "trail",
-    "stc": "stc",
-    "spatio_temporal_contrast": "stc",
-    "spatiotemporalcontrast": "stc",
-    "anti_flicker": "anti_flicker",
-    "antiflicker": "anti_flicker",
-    "flicker": "anti_flicker",
-}
-
-NOISE_FILTER_DISPLAY_NAMES = {
-    "none": "None",
-    "activity": "Activity",
-    "trail": "Trail",
-    "stc": "STC",
-    "anti_flicker": "AntiFlicker",
-}
-
-
-def normalize_noise_filter_type(filter_type):
-    key = str(filter_type or "none").strip().lower().replace("-", "_").replace(" ", "_")
-    return NOISE_FILTER_ALIASES.get(key, "none")
+def join_event_batches(parts):
+    """Join chronological batches without copying each structured field separately."""
+    if len(parts) == 1:
+        return parts[0]
+    if all(part.dtype == EVENT_CD_DTYPE and part.ndim == 1 and part.flags.c_contiguous
+           for part in parts):
+        return np.concatenate([part.view(np.uint8) for part in parts]).view(EVENT_CD_DTYPE)
+    return np.concatenate(parts)
 
 
 def event_field_name(events, candidates):
@@ -74,31 +60,6 @@ def event_time_field(events):
     return event_field_name(events, ("t", "timestamp", "ts"))
 
 
-def normalize_roi(roi, src_width, src_height):
-    if roi is None:
-        return None
-
-    try:
-        x, y, width, height = [int(v) for v in roi]
-        src_width = int(src_width)
-        src_height = int(src_height)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if width <= 0 or height <= 0 or src_width <= 0 or src_height <= 0:
-        return None
-
-    # Intersect the requested half-open rectangle with the sensor. An ROI
-    # entirely outside the sensor is invalid; forcing it into a 1-pixel strip
-    # would silently move the user's coordinates to an unrelated edge.
-    x1 = max(0, x)
-    y1 = max(0, y)
-    x2 = min(src_width, x + width)
-    y2 = min(src_height, y + height)
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return x1, y1, x2 - x1, y2 - y1
-
-
 def filter_events_by_roi(events, roi):
     if events is None or len(events) == 0 or not roi:
         return events
@@ -116,7 +77,12 @@ def empty_normalized_events():
     return empty, empty, empty
 
 
-def downsample_roi_normalize_events(data_numpy, roi):
+def _normalized_times(values, bounds):
+    low, high = bounds if bounds is not None else (values.min(), values.max())
+    return ((values - low) / (high - low + 1e-5)) * 0.1
+
+
+def downsample_roi_normalize_events(data_numpy, roi, *, time_bounds=None):
     if data_numpy is None or len(data_numpy) == 0 or not roi:
         return empty_normalized_events()
 
@@ -135,14 +101,10 @@ def downsample_roi_normalize_events(data_numpy, roi):
     x_values = np.clip(x_values, 0.0, 1.0)
     y_values = np.clip(y_values, 0.0, 1.0)
 
-    t_max = t_values.max()
-    t_min = t_values.min()
-    t_values = (t_values - t_min) / (t_max - t_min + 1e-5)
-    t_values = t_values * 0.1
-    return x_values, y_values, t_values
+    return x_values, y_values, _normalized_times(t_values, time_bounds)
 
 
-def downsample_crop_normalize_events(data_numpy, src_width=640, src_height=480, dst_width=512, dst_height=512):
+def downsample_crop_normalize_events(data_numpy, src_width=640, src_height=480, dst_width=512, dst_height=512, *, time_bounds=None):
     if data_numpy is None or len(data_numpy) == 0:
         return empty_normalized_events()
 
@@ -164,14 +126,10 @@ def downsample_crop_normalize_events(data_numpy, src_width=640, src_height=480, 
 
     x_values = x_values / dst_width
     y_values = y_values / dst_height
-    t_max = t_values.max()
-    t_min = t_values.min()
-    t_values = (t_values - t_min) / (t_max - t_min + 1e-5)
-    t_values = t_values * 0.1
-    return x_values, y_values, t_values
+    return x_values, y_values, _normalized_times(t_values, time_bounds)
 
 
-def downsample_normalize_events(data_numpy, src_width=640, src_height=480, dst_width=640, dst_height=480):
+def downsample_normalize_events(data_numpy, src_width=640, src_height=480, dst_width=640, dst_height=480, *, time_bounds=None):
     if data_numpy is None or len(data_numpy) == 0:
         return empty_normalized_events()
 
@@ -183,11 +141,44 @@ def downsample_normalize_events(data_numpy, src_width=640, src_height=480, dst_w
     x_values = x_values / dst_width
     y_values = y_values / dst_height
 
-    t_max = t_values.max()
-    t_min = t_values.min()
-    t_values = (t_values - t_min) / (t_max - t_min + 1e-5)
-    t_values = t_values * 0.1
-    return x_values, y_values, t_values
+    return x_values, y_values, _normalized_times(t_values, time_bounds)
+
+
+def _sample_window(events, width, roi, full_frame, count, rng):
+    # Choose ranks among eligible events before allocating the dense matrix.
+    # The time range must still include eligible points omitted by sampling.
+    x = events["x"]
+    eligible = None
+    if roi:
+        left, top, w, h = roi
+        y = events["y"]
+        eligible = np.flatnonzero(
+            (x >= left) & (x < left + w) & (y >= top) & (y < top + h)
+        )
+    elif not full_frame:
+        # Compare in sensor coordinates when scaling is exact. Avoid creating
+        # an N-element float64 array for common 320/640/1280-wide sensors.
+        if width in (320, 640, 1280):
+            columns = np.ascontiguousarray(x)
+            left, right = 96 * width // 640, 608 * width // 640
+        else:
+            columns = x * (640.0 / width)
+            left, right = 96, 608
+        eligible = np.flatnonzero((columns >= left) & (columns < right))
+
+    size = len(events) if eligible is None else len(eligible)
+    if size < count:
+        return None, None
+    # When every event passed the mask, ranks already index the source.
+    if size == len(events):
+        eligible = None
+    times = events["t"] if eligible is None else events["t"][eligible]
+    bounds = (times.min(), times.max())
+    if size == count:
+        return events[eligible] if eligible is not None else events, bounds
+    ranks = rng.choice(size, count, replace=False)
+    ranks.sort()
+    return events[ranks if eligible is None else eligible[ranks]], bounds
 
 
 def build_inference_payload(
@@ -200,24 +191,29 @@ def build_inference_payload(
     timestamp=None,
     rng=None,
 ):
-    if events is None or len(events) == 0:
+    if events is None or not len(events) or len(events) < target_points:
         return None
-
-    if timestamp is None:
-        time_field = event_time_field(events)
-        if time_field is None:
-            return None
-        timestamp = int(events[time_field][-1])
-
     time_field = event_time_field(events)
     if time_field is None:
         return None
+    if timestamp is None:
+        timestamp = int(events[time_field][-1])
+
+    time_bounds = None
+    if len(events) > target_points and target_points > 0:
+        events, time_bounds = _sample_window(
+            events, width, roi, fallback_normalization == "full",
+            target_points, rng if rng is not None else np.random,
+        )
+        if events is None:
+            return None
 
     nn_events = np.column_stack((events["x"], events["y"], events[time_field]))
     if roi:
         x_norm, y_norm, t_norm = downsample_roi_normalize_events(
             nn_events,
             roi,
+            time_bounds=time_bounds,
         )
         cropped = True
     elif fallback_normalization == "full":
@@ -225,6 +221,7 @@ def build_inference_payload(
             nn_events,
             src_width=width,
             src_height=height,
+            time_bounds=time_bounds,
         )
         cropped = False
     else:
@@ -232,19 +229,12 @@ def build_inference_payload(
             nn_events,
             src_width=width,
             src_height=height,
+            time_bounds=time_bounds,
         )
         cropped = True
 
     if len(x_norm) < target_points:
         return None
-
-    if len(x_norm) > target_points:
-        random_choice = rng.choice if rng is not None else np.random.choice
-        indices = random_choice(len(x_norm), target_points, replace=False)
-        indices.sort()
-        x_norm = x_norm[indices]
-        y_norm = y_norm[indices]
-        t_norm = t_norm[indices]
 
     clean_array = np.column_stack((t_norm, x_norm, y_norm)).astype(np.float32)
     return {
@@ -255,40 +245,67 @@ def build_inference_payload(
     }
 
 
-def put_latest(target_queue, payload):
-    if target_queue is None:
-        return
+def _control(item):
+    return item is INFERENCE_STOP_SIGNAL or (
+        isinstance(item, dict) and item.get("msg_type") == "CONFIG"
+    )
 
-    try:
-        if target_queue.full():
-            existing = target_queue.get_nowait()
-            if isinstance(existing, dict) and existing.get("msg_type") == "CONFIG":
-                target_queue.put_nowait(existing)
-                return
-    except queue.Empty:
-        pass
-    except queue.Full:
-        return
 
-    try:
-        target_queue.put_nowait(payload)
-    except queue.Full:
-        pass
+class LatestQueue(queue.Queue):
+    """FIFO for data with atomic eviction. Control messages keep their position."""
+
+    def discard_except(self, preserve):
+        """Remove stale work without temporarily exposing an empty control queue."""
+        with self.not_full:
+            retained = [item for item in self.queue if preserve(item)]
+            removed = len(self.queue) - len(retained)
+            if removed:
+                self.queue.clear()
+                self.queue.extend(retained)
+                self.unfinished_tasks -= removed
+                if not self.unfinished_tasks:
+                    self.all_tasks_done.notify_all()
+                self.not_full.notify_all()
+
+    def publish(self, payload):
+        # Use the same critical section as Queue.put; a consumer cannot drain
+        # the queue between checking capacity and replacing the oldest item.
+        with self.not_full:
+            if any(_control(item) for item in self.queue):
+                return False
+            if self.maxsize > 0 and self._qsize() >= self.maxsize:
+                self._get()
+            else:
+                self.unfinished_tasks += 1
+            self._put(payload)
+            self.not_empty.notify()
+            return True
 
 
 def replace_oldest_nowait(target_queue, payload):
     if target_queue is None:
         return False
 
-    try:
-        target_queue.put_nowait(payload)
-        return True
-    except queue.Full:
-        pass
+    if isinstance(target_queue, LatestQueue):
+        return target_queue.publish(payload)
 
-    try:
-        target_queue.get_nowait()
-        target_queue.put_nowait(payload)
-        return True
-    except (queue.Empty, queue.Full):
-        return False
+    # Compatibility with injected queues that expose only the public API.
+    for attempt in range(3):
+        try:
+            target_queue.put_nowait(payload)
+            return True
+        except queue.Full:
+            if attempt == 2:
+                break
+        try:
+            item = target_queue.get_nowait()
+        except queue.Empty:
+            continue
+        if _control(item):
+            target_queue.put_nowait(item)
+            return False
+    return False
+
+
+# Compatibility name for external payload producers.
+put_latest = replace_oldest_nowait

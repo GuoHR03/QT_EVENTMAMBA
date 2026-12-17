@@ -44,8 +44,8 @@ class InferenceUiPorts:
     begin_close_cleanup: Callable[[], None]
     complete_close: Callable[[], None]
     choose_weights_file: Callable[[], Optional[str]]
-    shutdown: Optional[ApplicationShutdownCoordinator] = None
-    stop_network_async: Optional[Callable] = None
+    shutdown: ApplicationShutdownCoordinator
+    stop_network_async: Callable[[Callable[[Optional[Exception]], None]], None]
 
 
 class InferenceOperationCoordinator:
@@ -66,24 +66,7 @@ class InferenceOperationCoordinator:
         # Busy lasts until queued result and finished signals are both handled.
         return self.state.busy or self._network_stop_pending
 
-    def stop_network_before_backend(self, action):
-        try:
-            self.controller.stop_model_network()
-        except Exception as exc:
-            self.view_state.set_model_error()
-            self.ports.append_log(
-                f"{action}推理前停止网络线程失败：{exc}",
-                "error",
-            )
-            self._observe_runtime_state()
-            return False
-        return True
-
     def after_network_stop(self, action, continuation):
-        if self.ports.stop_network_async is None:
-            if self.stop_network_before_backend(action):
-                return continuation()
-            return False
         self._network_stop_pending = True
         self.ports.set_prediction_mode_controls_enabled(False)
 
@@ -94,7 +77,7 @@ class InferenceOperationCoordinator:
                 return
             if error is not None:
                 self.view_state.set_model_error()
-                self.ports.append_log(str(error), "error")
+                self.ports.append_log(f"{action}推理前停止网络线程失败：{error}", "error")
                 self.ports.set_prediction_mode_controls_enabled(True)
                 self._observe_runtime_state()
                 return
@@ -108,18 +91,19 @@ class InferenceOperationCoordinator:
 
     def select_weight_file(self):
         if self.busy or self.state.close_pending:
-            return
+            return False
         if self.controller.is_inference_running():
             self.ports.append_log(
                 "请先停止推理服务，再选择其他模型",
                 "warning",
             )
-            return
+            return False
         weights_path = self.ports.choose_weights_file()
         if not weights_path:
-            return
+            return False
         self.view_state.set_weight_file(weights_path)
         self.controller.set_weights_path(weights_path)
+        return True
 
     def load_model(self):
         if self.state.close_pending:
@@ -174,21 +158,23 @@ class InferenceOperationCoordinator:
             self.ports.append_log("已有推理服务操作正在进行，请稍候", "warning")
             return False
 
-        worker = self.worker_factory(operation_name, operation, self.ports.parent)
-        worker.succeeded.connect(self.handle_success)
-        worker.failed.connect(self.handle_failure)
-        worker.cancelled.connect(self.handle_cancelled)
-        worker.finished.connect(self.finish)
-        if not self.state.attach(worker):
-            worker.deleteLater()
-            return False
-
-        self.ports.set_prediction_mode_controls_enabled(False)
+        worker = None
         try:
+            worker = self.worker_factory(operation_name, operation, self.ports.parent)
+            worker.succeeded.connect(self.handle_success)
+            worker.failed.connect(self.handle_failure)
+            worker.cancelled.connect(self.handle_cancelled)
+            worker.finished.connect(self.finish)
+            if not self.state.attach(worker):
+                worker.deleteLater()
+                return False
+
+            self.ports.set_prediction_mode_controls_enabled(False)
             worker.start()
         except Exception as exc:
             self.state.detach()
-            worker.deleteLater()
+            if worker is not None:
+                worker.deleteLater()
             self.ports.set_prediction_mode_controls_enabled(True)
             self.handle_failure(operation_name, str(exc))
             return False
@@ -244,15 +230,7 @@ class InferenceOperationCoordinator:
         self.ports.append_log(f"{action}失败：{message}", "error")
 
         if operation_name == INFERENCE_CLOSE:
-            shutdown = self.ports.shutdown
-            if shutdown is not None:
-                shutdown.abort(message)
-            else:
-                self.state.abort_close()
-            self.ports.set_window_enabled(True)
-            self.ports.start_health_timer()
-            self.view_state.set_model_error()
-            self._observe_runtime_state()
+            self._recover_close(message)
             return
         if self.state.close_pending:
             return
@@ -261,21 +239,20 @@ class InferenceOperationCoordinator:
 
     def handle_cancelled(self, operation_name):
         if operation_name == INFERENCE_CLOSE:
-            shutdown = self.ports.shutdown
-            if shutdown is not None:
-                shutdown.abort("关闭清理被取消")
-            else:
-                self.state.abort_close()
-            self.ports.set_window_enabled(True)
-            self.ports.start_health_timer()
-            self.view_state.set_model_error()
+            self._recover_close("关闭清理被取消")
             self.ports.append_log("关闭清理被取消，窗口保持打开", "warning")
-            self._observe_runtime_state()
             return
         if self.state.close_pending:
             return
         self.view_state.set_model_error()
         self.ports.append_log(f"推理操作已取消：{operation_name}", "warning")
+        self._observe_runtime_state()
+
+    def _recover_close(self, message):
+        self.ports.shutdown.abort(message)
+        self.ports.set_window_enabled(True)
+        self.ports.start_health_timer()
+        self.view_state.set_model_error()
         self._observe_runtime_state()
 
     def finish(self):

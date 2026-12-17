@@ -1,11 +1,8 @@
 from threading import RLock
 from typing import Optional
 
-from backend.event_processing import (
-    NOISE_FILTER_DISPLAY_NAMES,
-    normalize_noise_filter_type,
-    to_event_cd,
-)
+from backend.event_processing import to_event_cd
+from backend.playback_config import NOISE_FILTER_DISPLAY_NAMES, normalize_noise_filter_type
 
 
 try:

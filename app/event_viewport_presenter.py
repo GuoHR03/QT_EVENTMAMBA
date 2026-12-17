@@ -6,7 +6,7 @@ from typing import Callable, Optional, Protocol, Tuple
 import numpy as np
 
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtGui import QImage, QPaintDevice, QPixmap
 from PyQt6.QtWidgets import QLabel, QWidget
 
 from .controller_ports import SourceController
@@ -18,7 +18,7 @@ from .view_state import source_is_file
 
 
 class FrameOverlay(Protocol):
-    def draw(self, image: QImage, timestamp: int, width: int, height: int) -> object: ...
+    def draw(self, image: QPaintDevice, timestamp: int, width: int, height: int) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -34,27 +34,28 @@ class EventViewportPorts:
     input_file_label: QLabel
     set_status_chip: Callable[[QLabel, str, str], None]
     frame_overlays: Tuple[FrameOverlay, ...] = ()
+    on_overlay: Optional[Callable[[object], None]] = None
 
 
 class EventViewportPresenter:
     def __init__(self, ports: EventViewportPorts):
         self.ports = ports
+        self.prediction_visible = True
         self.frame_size: Optional[Tuple[int, int]] = None
         self.input_file_display_name: Optional[str] = None
+
+    def set_prediction_visible(self, visible: bool) -> None:
+        self.prediction_visible = visible
 
     def display_image(self, cv_img: np.ndarray, img_timestamp: int) -> None:
         ports = self.ports
         if hasattr(cv_img, "flags") and not cv_img.flags["C_CONTIGUOUS"]:
             cv_img = cv_img.copy()
 
-        if len(cv_img.shape) == 3:
-            height, width, channel = cv_img.shape
-            bytes_per_line = channel * width
-            img_format = QImage.Format.Format_BGR888
-        else:
-            height, width = cv_img.shape
-            bytes_per_line = width
-            img_format = QImage.Format.Format_Grayscale8
+        height, width = cv_img.shape[:2]
+        grayscale = cv_img.ndim == 2 or cv_img.shape[2] == 1
+        img_format = QImage.Format.Format_Grayscale8 if grayscale else QImage.Format.Format_BGR888
+        bytes_per_line = cv_img.strides[0]
 
         frame_size = (width, height)
         if frame_size != self.frame_size:
@@ -73,19 +74,24 @@ class EventViewportPresenter:
             )
 
         q_img = QImage(cv_img.data, width, height, bytes_per_line, img_format)
+        # Paint directly on the display pixmap to avoid detaching Qt's borrowed
+        # BGR buffer. Grayscale overlays must retain their original luminance.
+        surface = q_img if grayscale else QPixmap.fromImage(q_img)
+        # Matching also evicts expired samples while the overlay is hidden.
         matched_prediction = ports.predictions.match_frame(img_timestamp)
-        if matched_prediction is not None:
-            draw_prediction(
-                q_img,
+        drawn = False
+        if self.prediction_visible and matched_prediction is not None:
+            drawn = draw_prediction(
+                surface,
                 matched_prediction,
                 width,
                 height,
                 ports.settings.roi,
             )
         for overlay in ports.frame_overlays:
-            overlay.draw(q_img, img_timestamp, width, height)
+            overlay.draw(surface, img_timestamp, width, height)
 
-        pixmap = QPixmap.fromImage(q_img)
+        pixmap = surface if isinstance(surface, QPixmap) else QPixmap.fromImage(surface)
         target_size = ports.camera_image_label.size()
         # Qt still allocates a new pixmap for scaled(), even when the source
         # already matches the viewport.  Sensor-native and fitted views hit
@@ -97,6 +103,8 @@ class EventViewportPresenter:
                 Qt.TransformationMode.FastTransformation,
             )
         ports.camera_image_label.setPixmap(pixmap)
+        if drawn and ports.on_overlay is not None:
+            ports.on_overlay(matched_prediction)
 
     def elide_input_file_name(self) -> None:
         ports = self.ports

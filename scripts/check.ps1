@@ -13,24 +13,12 @@ $DevPython = Join-Path $DevDirectory "Scripts\python.exe"
 $UiPython = Join-Path $ProjectRoot ".qtcreator\Pythonvenv\Scripts\python.exe"
 $BackendPython = Join-Path $ProjectRoot ".venv-onnx-win\Scripts\python.exe"
 
+. (Join-Path $PSScriptRoot "common.ps1")
+
 function Assert-FileExists {
     param([string]$Path, [string]$Description)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "$Description is missing: $Path"
-    }
-}
-
-function Invoke-Checked {
-    param(
-        [string]$Label,
-        [string]$Executable,
-        [string[]]$Arguments
-    )
-
-    Write-Host "==> $Label"
-    & $Executable @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Label failed with exit code $LASTEXITCODE"
     }
 }
 

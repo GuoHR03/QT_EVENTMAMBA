@@ -1,8 +1,9 @@
 """Pace offline CD event batches independently of display FPS and packet size."""
 
+from bisect import bisect_left
 import time
 
-import numpy as np
+from backend.event_processing import join_event_batches
 
 from backend.replay_clock import ReplayClock, frame_interval_us
 
@@ -18,7 +19,7 @@ def run_event_replay_loop(
 ):
     frame_buffer = []
     frame_buffer_roi = _NO_ROI
-    raw_buffer = None
+    pending = []
     clock = None
     slicer = event_pipeline.inference_slicer
     inference_interval = slicer.interval_us if slicer is not None else None
@@ -30,24 +31,22 @@ def run_event_replay_loop(
             return
         if events is None or len(events) == 0:
             continue
-        if start_time_us:
-            events = events[events["t"] >= int(start_time_us)]
-        if len(events) == 0:
-            continue
+        if start_time_us and int(events["t"][0]) < start_time_us:
+            if int(events["t"][-1]) < start_time_us:
+                continue
+            events = events[bisect_left(events["t"], start_time_us):]
 
         roi = event_pipeline.current_roi_snapshot()[1]
         if roi != frame_buffer_roi:
             frame_buffer = []
-            raw_buffer = None
+            pending.clear()
             frame_buffer_roi = roi
-        raw_buffer = np.concatenate((raw_buffer, events)) if raw_buffer is not None and len(raw_buffer) else events
+        raw_buffer = events
         if clock is None:
             first_time = int(raw_buffer["t"][0])
             cursor_time_us = first_time
             factor = replay_factor_getter() if replay_factor_getter is not None else replay_factor
             clock = ReplayClock.start(first_time, _active_frame_interval_us(fps, fps_getter), now(), factor)
-            if inference_interval is not None:
-                next_inference_time = first_time + inference_interval
 
         while len(raw_buffer) and is_running():
             frame_start = clock.next_frame_time - clock.frame_interval_us
@@ -58,9 +57,14 @@ def run_event_replay_loop(
                 frame_start = cursor_time_us
             clock.reschedule_next_frame(interval, frame_start)
             boundary = clock.next_frame_time
-            if next_inference_time is not None:
+            if inference_interval is not None and event_pipeline.analysis_enabled():
+                if next_inference_time is None:
+                    next_inference_time = cursor_time_us + inference_interval
                 boundary = min(boundary, next_inference_time)
+            else:
+                next_inference_time = None
             if int(raw_buffer["t"][-1]) < boundary:
+                pending.append(raw_buffer)
                 break
             clock.sleep_until(
                 boundary, sleep, now,
@@ -77,8 +81,19 @@ def run_event_replay_loop(
             if snapshot[1] != frame_buffer_roi:
                 frame_buffer = []
                 frame_buffer_roi = snapshot[1]
-            split = int(np.searchsorted(raw_buffer["t"], boundary, side="left"))
+            # A new FPS or a newly enabled model may move the deadline
+            # inside an earlier fragment. Materialize that case only once.
+            if pending and int(pending[-1]["t"][-1]) >= boundary:
+                pending.append(raw_buffer)
+                raw_buffer = join_event_batches(pending)
+                pending.clear()
+            split = bisect_left(raw_buffer["t"], boundary)
             chunk, raw_buffer = raw_buffer[:split], raw_buffer[split:]
+            if pending:
+                if len(chunk):
+                    pending.append(chunk)
+                chunk = join_event_batches(pending)
+                pending.clear()
             processed = event_pipeline.process_events(
                 chunk, render=False, roi_snapshot=snapshot, completed_until_us=boundary,
             )
@@ -95,7 +110,8 @@ def run_event_replay_loop(
                 progress_callback(boundary)
 
     # Finish a short last frame at its event time, without publishing future data.
-    if clock is not None and raw_buffer is not None and len(raw_buffer) and is_running():
+    if clock is not None and pending and is_running():
+        raw_buffer = join_event_batches(pending)
         last_time = int(raw_buffer["t"][-1])
         clock.sleep_until(last_time, sleep, now, min_sleep_s=0.0, reset_sensor_time=last_time,
             replay_factor_getter=replay_factor_getter, factor_reset_sensor_time=cursor_time_us,
@@ -118,7 +134,7 @@ def run_event_replay_loop(
 
 def _render_frame_buffer(chunks, roi, event_pipeline):
     if chunks and event_pipeline.is_roi_current(roi):
-        event_pipeline.render_events(np.ascontiguousarray(np.concatenate(chunks)))
+        event_pipeline.render_events(join_event_batches(chunks))
 
 
 def _active_frame_interval_us(fps, fps_getter=None):

@@ -105,6 +105,7 @@
         "backend/predictor_registry.py",
         "backend/protocol.py",
         "backend/raw_metadata.py",
+        "backend/raw_seek.py",
         "backend/qt_frame_dispatcher.py",
         "backend/qt_thread_wait.py",
         "backend/realtime_inference.py",
@@ -121,9 +122,11 @@
         "backend/windows_process.py",
         "backend/wsl_process.py",
         "backend/zmq_protocol.py",
+        "tools/process_metrics.py",
         "tools/smoke_ui_window.py",
         "tools/soak_ui_replay.py",
         "tools/validate_runtime_contract.py",
+        "scripts/common.ps1",
         "scripts/setup_dev.ps1",
         "scripts/check.ps1"
     ]

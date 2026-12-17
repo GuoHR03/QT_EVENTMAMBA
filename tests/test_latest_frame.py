@@ -8,9 +8,9 @@ import pytest
 from backend.latest_frame import LatestFrameMailbox
 
 
-def mailbox_with_scheduler():
+def mailbox_with_scheduler(clock=None):
     wakes, frames = deque(), []
-    mailbox = LatestFrameMailbox(lambda: wakes.append(mailbox.drain))
+    mailbox = LatestFrameMailbox(lambda: wakes.append(mailbox.drain), clock=clock)
     token = mailbox.begin_source(lambda image, timestamp: frames.append((image, timestamp)))
     return mailbox, token, wakes, frames
 
@@ -136,8 +136,17 @@ def test_delivery_metrics_measure_latest_frame_wait_and_reset_interval():
     assert (empty.submitted, empty.overwritten, empty.delivered, empty.wait_p95_ms) == (0, 0, 0, 0)
 
 
-def test_delivery_metrics_do_not_count_source_changes_as_overload():
+def test_delivery_metrics_disabled_by_default():
     mailbox, token, wakes, frames = mailbox_with_scheduler()
+    mailbox.submit(token, "old", 1)
+    mailbox.submit(token, "new", 2)
+    wakes.popleft()()
+    assert frames == [("new", 2)]
+    assert mailbox.take_metrics() is None
+
+
+def test_delivery_metrics_do_not_count_source_changes_as_overload():
+    mailbox, token, wakes, frames = mailbox_with_scheduler(clock=lambda: 1.0)
     mailbox.submit(token, "old", 1)
     mailbox.clear()
     assert not mailbox.submit(token, "stale", 2)

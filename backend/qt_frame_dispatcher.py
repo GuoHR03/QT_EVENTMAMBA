@@ -1,10 +1,12 @@
 """Deliver coalesced camera frames on the dispatcher's Qt/UI thread."""
 
 import logging
+import time
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 
 from backend.latest_frame import LatestFrameMailbox
+from backend.settings import performance_enabled
 
 
 class QtFrameDispatcher(QObject):
@@ -12,12 +14,13 @@ class QtFrameDispatcher(QObject):
 
     def __init__(self):
         super().__init__()
-        self._mailbox = LatestFrameMailbox(self._frame_ready.emit)
+        clock = time.perf_counter if performance_enabled() else None
+        self._mailbox = LatestFrameMailbox(self._frame_ready.emit, clock=clock)
         self._frame_ready.connect(self._drain, Qt.ConnectionType.QueuedConnection)
-        self._metrics_timer = QTimer(self)
-        self._metrics_timer.setInterval(5000)
-        self._metrics_timer.timeout.connect(self._report_metrics)
-        self._metrics_timer.start()
+        if clock is not None:
+            self._metrics_timer = QTimer(self)
+            self._metrics_timer.timeout.connect(self._report_metrics)
+            self._metrics_timer.start(5000)
 
     def _report_metrics(self):
         metrics = self._mailbox.take_metrics()

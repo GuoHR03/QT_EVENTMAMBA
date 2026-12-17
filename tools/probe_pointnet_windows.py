@@ -1,6 +1,7 @@
 """Check Windows ONNX CUDA deployments against saved PyTorch real-event references."""
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -14,6 +15,7 @@ from backend.ellipse_decoder import decode_ellipse_vsa
 
 
 def main():
+    os.environ["UI_EVENT_PERFORMANCE"] = "1"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default="artifacts/pointnet_windows_validation.json")
     parser.add_argument("--warmups", type=int, default=10)

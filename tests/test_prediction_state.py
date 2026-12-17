@@ -38,3 +38,13 @@ def test_duplicate_timestamp_and_clear_for_backward_seek():
 def test_invalid_capacity():
     with pytest.raises(ValueError):
         PredictionState(max_predictions=0)
+
+
+def test_match_prefers_exact_then_latest_past_and_preserves_future():
+    state = PredictionState(interval_ms=20)
+    exact = add(state, 100000)
+    add(state, 80000)
+    future = add(state, 120000)
+    assert state.match_frame(100000) is exact
+    assert state.match_frame(119999) is exact
+    assert state.match_frame(120000) is future

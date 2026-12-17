@@ -9,6 +9,7 @@ import numpy as np
 from backend.ellipse_decoder import EllipseVsaDecoder
 from backend.model_contract import EVENT_SHAPE, MODEL_INPUT_SHAPE, FPS_STAGE_COUNTS
 from backend.pointnet_sampling import pointnet_fps_inputs
+from backend.settings import performance_enabled
 
 METADATA_KEY = "pointnet.deployment"
 LOGGER = logging.getLogger(__name__)
@@ -54,6 +55,7 @@ class PointNetOnnxEllipsePredictor:
     def __init__(self, model_path, matrix_path=None, custom_op_library=None, seed=7):
         import onnxruntime as ort
 
+        self._timing = performance_enabled()
         self.model_path = str(Path(model_path).resolve())
         if not Path(self.model_path).is_file():
             raise FileNotFoundError(f"PointNet ONNX model not found: {self.model_path}")
@@ -154,20 +156,21 @@ class PointNetOnnxEllipsePredictor:
         LOGGER.warning("PointNet CUDA unavailable; falling back to CPU: %s", error)
 
     def run_model(self, event_data, rng=None):
-        self.last_stage_ms = {}
+        self.last_stage_ms = {} if self._timing else None
         events = np.asarray(event_data, dtype=np.float32)
         if events.shape != EVENT_SHAPE or not np.isfinite(events).all():
             raise ValueError(f"PointNet requires finite events with shape {EVENT_SHAPE}")
         feeds = {"events": np.ascontiguousarray(events.T[None])}
-        sampling_started = time.perf_counter()
+        sampling_started = time.perf_counter() if self._timing else None
         if self.metadata["sampling"] == "pointnet-fps":
             indices = pointnet_fps_inputs(events, self.rng if rng is None else rng)
             feeds.update({f"fps{i}": value for i, value in enumerate(indices)})
-        self.last_stage_ms["sampling"] = (
-            (time.perf_counter() - sampling_started) * 1000.0
-            if self.metadata["sampling"] == "pointnet-fps" else 0.0
-        )
-        model_started = time.perf_counter()
+        if self._timing:
+            self.last_stage_ms["sampling"] = (
+                (time.perf_counter() - sampling_started) * 1000.0
+                if self.metadata["sampling"] == "pointnet-fps" else 0.0
+            )
+        model_started = time.perf_counter() if self._timing else None
         try:
             return self.session.run(None, feeds)[0]
         except Exception as exc:
@@ -185,15 +188,17 @@ class PointNetOnnxEllipsePredictor:
             return self.session.run(None, feeds)[0]
         finally:
             # Include failed CUDA execution and CPU recovery in this stage.
-            self.last_stage_ms["model"] = (time.perf_counter() - model_started) * 1000.0
+            if self._timing:
+                self.last_stage_ms["model"] = (time.perf_counter() - model_started) * 1000.0
 
     def predict(self, event_data):
         output = self.run_model(event_data)
-        decode_started = time.perf_counter()
+        decode_started = time.perf_counter() if self._timing else None
         if self.decoder is not None:
             output = self.decoder.decode(output)
         values = np.asarray(output, dtype=np.float32).reshape(-1)
         if values.shape != (5,) or not np.isfinite(values).all():
             raise ValueError("PointNet returned invalid ellipse parameters")
-        self.last_stage_ms["decode"] = (time.perf_counter() - decode_started) * 1000.0
+        if self._timing:
+            self.last_stage_ms["decode"] = (time.perf_counter() - decode_started) * 1000.0
         return values.tolist()

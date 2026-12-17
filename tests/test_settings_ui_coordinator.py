@@ -76,9 +76,22 @@ def scenario():
         align_model_to_mode=record("align"),
         restart_inference=record("restart"), append_log=record("log"),
         set_runtime_status=record("status"),
-        warn=record("warn"), process_events=record("process"),
+        warn=record("warn"),
     )
     return SettingsUiCoordinator(ports), settings, controller, state, events, controls
+
+
+def test_only_valid_changed_live_roi_requires_restart(scenario):
+    coordinator, settings, controller, state, *_ = scenario
+    changed = (10, 20, 30, 40)
+    assert coordinator.requires_camera_restart(changed)
+    assert not coordinator.requires_camera_restart(settings.roi)
+    assert not coordinator.requires_camera_restart((800, 800, 20, 20))
+    controller.source_mode = "file"
+    assert not coordinator.requires_camera_restart(changed)
+    controller.source_mode = "live"
+    state["running"] = False
+    assert not coordinator.requires_camera_restart(changed)
 
 
 def test_invalid_roi_does_not_apply_or_restart(scenario):

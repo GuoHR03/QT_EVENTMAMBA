@@ -13,7 +13,12 @@ from backend.lifecycle import (
 from backend.playback_config import PlaybackConfig, PlaybackConfigController, playback_restart_required
 from backend.replay_clock import clamp_fraction
 from backend.source_metadata_service import SourceMetadataService
-from backend.qt_thread_wait import wait_for_thread
+from backend.qt_thread_wait import (
+    defer_stop_completion,
+    request_thread_stop,
+    wait_for_thread,
+    wait_for_thread_async,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +39,7 @@ class CameraService:
         source_ready_callback=None,
         state_callback=None,
         display_dispatcher=None,
+        metadata_result_callback=None,
     ):
         self.frame_queue = frame_queue
         self.image_signal = image_signal
@@ -46,6 +52,7 @@ class CameraService:
             else _create_display_dispatcher()
         )
         self.metadata_service = metadata_service or SourceMetadataService()
+        self._metadata_result_callback = metadata_result_callback or self.apply_resolved_duration
         self._source_ready_callback = source_ready_callback
         self._operation_lock = RLock()
         self._lifecycle = LifecycleStateMachine(callback=state_callback)
@@ -115,6 +122,7 @@ class CameraService:
             return self._switch_source_locked(file_path, restart_if_running, config)
 
     def _switch_source_locked(self, file_path, restart_if_running, config=None):
+        self.metadata_service.cancel_pending()
         was_running = self.is_running()
         if self.thread is not None:
             self.stop(emit_finished=False)
@@ -162,23 +170,25 @@ class CameraService:
             self.stop(emit_finished=False)
         self._set_state(STATE_STARTING)
         self._source_generation += 1
-        config = config or self.config_controller.get()
-        self.config_controller.set(config)
-        self._source_ready = False
-        self.last_seek_fraction = clamp_fraction(seek_fraction)
-
-        kwargs = {
-            "config_controller": self.config_controller,
-            "target_queue": self.frame_queue,
-            "seek_fraction": self.last_seek_fraction,
-            "duration_hint_us": self._duration_hint_for_current_file(),
-            "report_noise_filter_status": report_noise_filter_status,
-            "analysis_enabled": self._analysis_enabled,
-        }
-        if self.file_path:
-            kwargs["file_path"] = self.file_path
-
         try:
+            config = config or self.config_controller.get()
+            self.config_controller.set(config)
+            self._source_ready = False
+            self.last_seek_fraction = clamp_fraction(seek_fraction)
+            self._last_progress_current_us = 0
+            self._last_progress_total_us = 0
+
+            kwargs = {
+                "config_controller": self.config_controller,
+                "target_queue": self.frame_queue,
+                "seek_fraction": self.last_seek_fraction,
+                "duration_hint_us": self._duration_hint_for_current_file(),
+                "report_noise_filter_status": report_noise_filter_status,
+                "analysis_enabled": self._analysis_enabled,
+            }
+            if self.file_path:
+                kwargs["file_path"] = self.file_path
+
             self.thread = self._thread_factory(**kwargs)
             generation = self._source_generation
             thread = self.thread
@@ -253,6 +263,10 @@ class CameraService:
                 report_noise_filter_status=report_noise_filter_status,
             )
 
+    def require_stopped(self):
+        if self.thread is not None or self._async_join is not None:
+            raise RuntimeError("Previous camera thread must exit before resuming playback")
+
     def seek(self, seek_fraction):
         with self._operation_lock:
             seek_fraction = clamp_fraction(seek_fraction)
@@ -277,6 +291,10 @@ class CameraService:
                 seek_fraction=seek_fraction,
                 report_noise_filter_status=False,
             )
+
+    @property
+    def filter_retry_pending(self):
+        return bool(getattr(self.thread, "filter_retry_pending", False))
 
     def apply_config(self, config):
         current = self.config_controller.get()
@@ -303,37 +321,32 @@ class CameraService:
         with self._operation_lock:
             return self._stop_locked(emit_finished=emit_finished, preserve_error=preserve_error)
 
-    def _stop_locked(self, emit_finished=True, preserve_error=False):
+    def _begin_stop(self, preserve_error):
         if self._async_join is not None:
             raise RuntimeError("Camera stop is still in progress")
+        self.metadata_service.cancel_pending()
         self._display_dispatcher.clear()
         source_error = self.last_error if preserve_error and self.state == STATE_FAILED else None
-        if not self.thread:
+        if self.thread is None:
             self._clear_frame_queue()
             self._set_state(STATE_FAILED if source_error else STATE_STOPPED, source_error)
-            return
+            return source_error, None
+        return source_error, self._request_thread_stop()
 
-        self._request_thread_stop()
-        stop_timeout_ms = self._stop_timeout_ms()
+    def _stop_locked(self, emit_finished=True, preserve_error=False):
+        source_error, stop_timeout_ms = self._begin_stop(preserve_error)
+        if self.thread is None:
+            return
         if not wait_for_thread(self.thread, stop_timeout_ms):
             raise self._stop_timeout_error()
         self._complete_thread_stop(source_error, emit_finished)
 
     def stop_async(self, completed, preserve_error=False):
         """Request stop on the UI thread; completed(error) runs after joining."""
-        from PyQt6.QtCore import QTimer
-        from backend.qt_thread_join import AsyncThreadJoin
-
-        if self._async_join is not None:
-            raise RuntimeError("Camera stop is still in progress")
-        self._display_dispatcher.clear()
-        source_error = self.last_error if preserve_error and self.state == STATE_FAILED else None
+        source_error, stop_timeout_ms = self._begin_stop(preserve_error)
         if self.thread is None:
-            self._clear_frame_queue()
-            self._set_state(STATE_FAILED if source_error else STATE_STOPPED, source_error)
-            QTimer.singleShot(0, lambda: completed(None))
+            defer_stop_completion(completed)
             return
-        self._request_thread_stop()
 
         def joined(success):
             self._async_join = None
@@ -346,7 +359,7 @@ class CameraService:
                 error = exc
             completed(error)
 
-        self._async_join = AsyncThreadJoin(self.thread, self._stop_timeout_ms(), joined)
+        self._async_join = wait_for_thread_async(self.thread, stop_timeout_ms, joined)
 
     def _request_thread_stop(self):
         self._source_generation += 1
@@ -359,52 +372,29 @@ class CameraService:
             except Exception:
                 LOGGER.exception("Failed to stop RAW recording while stopping camera")
 
-        if self._thread_image_handler is not None:
-            try:
-                self.thread.image_signal.disconnect(self._thread_image_handler)
-            except (TypeError, RuntimeError, ValueError):
-                pass
-        if self._thread_status_handler is not None:
-            try:
-                self.thread.status_signal.disconnect(self._thread_status_handler)
-            except (TypeError, RuntimeError, ValueError):
-                pass
-        error_signal = getattr(self.thread, "error_signal", None)
-        if error_signal is not None and self._thread_error_handler is not None:
-            try:
-                error_signal.disconnect(self._thread_error_handler)
-            except (TypeError, RuntimeError, ValueError):
-                pass
-
-        # A responsive join processes queued signals. Suppress the old thread's
-        # callback until cleanup is complete, then notify exactly once below.
+        # A queued finish may arrive during the join even after disconnect.
         if self._thread_finished_token is not None:
             self._thread_finished_token["emit"] = False
-        try:
-            self.thread.finished_signal.disconnect(self._thread_finished_handler)
-        except (TypeError, RuntimeError, ValueError):
-            pass
-        if self._thread_progress_handler is not None:
+        for name, handler in (
+            ("image_signal", self._thread_image_handler),
+            ("status_signal", self._thread_status_handler),
+            ("error_signal", self._thread_error_handler),
+            ("finished_signal", self._thread_finished_handler),
+            ("progress_signal", self._thread_progress_handler),
+            ("source_ready_signal", self._thread_source_ready_handler),
+        ):
+            if handler is None:
+                continue
             try:
-                self.thread.progress_signal.disconnect(self._thread_progress_handler)
+                signal = getattr(self.thread, name, None)
+                if signal is not None:
+                    signal.disconnect(handler)
             except (TypeError, RuntimeError, ValueError):
-                pass
-        source_ready_signal = getattr(self.thread, "source_ready_signal", None)
-        if source_ready_signal is not None and self._thread_source_ready_handler is not None:
-            try:
-                source_ready_signal.disconnect(self._thread_source_ready_handler)
-            except (TypeError, RuntimeError, ValueError):
-                pass
+                # Qt may have disconnected or destroyed this signal already.
+                continue
 
-        self.thread.stop()
-        request_interruption = getattr(self.thread, "requestInterruption", None)
-        if callable(request_interruption):
-            request_interruption()
-    def _stop_timeout_ms(self):
-        return max(
-            1,
-            int(getattr(self.thread, "cooperative_stop_timeout_ms", 3000)),
-        )
+        return request_thread_stop(self.thread, 3000)
+
     def _stop_timeout_error(self):
         error = RuntimeError(
             "Camera thread did not stop cooperatively; source switch aborted"
@@ -430,24 +420,26 @@ class CameraService:
             self.finished_signal.emit()
 
     def start_recording(self):
-        if self.source_mode != SOURCE_MODE_LIVE or not self.is_running():
+        thread = self.thread
+        if self.source_mode != SOURCE_MODE_LIVE or thread is None or not thread.isRunning():
             return False
         try:
-            started = bool(self.thread.start_recording())
+            started = bool(thread.start_recording())
         except Exception:
             LOGGER.exception("Failed to start RAW recording")
             return False
-        return started and bool(self.thread.is_recording)
+        return started and bool(thread.is_recording)
 
     def stop_recording(self):
-        if not self.is_running():
+        thread = self.thread
+        if thread is None or not thread.isRunning():
             return False
         try:
-            stopped = bool(self.thread.stop_recording())
+            stopped = bool(thread.stop_recording())
         except Exception:
             LOGGER.exception("Failed to stop RAW recording")
             return False
-        return stopped and not bool(self.thread.is_recording)
+        return stopped and not bool(thread.is_recording)
 
     def current_config(self):
         return self.config_controller.get()
@@ -463,10 +455,18 @@ class CameraService:
     def _forward_progress(self, current_us, total_us):
         current_us = max(0, int(current_us or 0))
         total_us = max(0, int(total_us or 0))
+        # A RAW reader opened before the scan completed keeps reporting zero.
+        # Keep the duration resolved for this playback generation.
+        if total_us == 0:
+            total_us = self._last_progress_total_us
+        if total_us > 0:
+            current_us = min(current_us, total_us)
+        # Recording the duration stats the source and both RAW sidecars.
+        # Keep filesystem access out of steady-state progress delivery.
+        if total_us > 0 and total_us != self._last_progress_total_us and self.file_path:
+            self.metadata_service.record_duration(self.file_path, total_us)
         self._last_progress_current_us = current_us
         self._last_progress_total_us = total_us
-        if total_us > 0 and self.file_path:
-            self.metadata_service.record_duration(self.file_path, total_us)
         self.progress_signal.emit(current_us, total_us)
 
     def _handle_progress(self, thread, generation, current_us, total_us):
@@ -502,26 +502,27 @@ class CameraService:
     def _set_state(self, state, error=None):
         self._lifecycle.transition(state, error=error)
 
+    def close_metadata_resources(self):
+        self.metadata_service.close()
+
     def _ensure_raw_duration_scan(self):
         generation = self._source_generation
         self.metadata_service.ensure_duration_scan(
             self.file_path,
-            callback=lambda input_path, duration_us: self._handle_duration_resolved(
+            callback=lambda input_path, duration_us: self._metadata_result_callback(
                 input_path,
                 duration_us,
-                generation=generation,
+                generation,
             ),
         )
 
-    def _handle_duration_resolved(self, input_path, duration_us, generation=None):
-        if self.file_path != input_path:
+    def apply_resolved_duration(self, input_path, duration_us, generation=None):
+        if (self.file_path != input_path or
+                (generation is not None and generation != self._source_generation)):
             return
 
         duration_us = max(0, int(duration_us or 0))
-        if generation is not None and generation != self._source_generation:
-            current_us = int(duration_us * self.last_seek_fraction)
-        else:
-            current_us = self._last_progress_current_us
+        current_us = self._last_progress_current_us
         current_us = min(max(0, current_us), duration_us)
         self._last_progress_current_us = current_us
         self._last_progress_total_us = duration_us

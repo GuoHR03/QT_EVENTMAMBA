@@ -36,13 +36,18 @@ class AsyncThreadJoin(QObject):
         if not self._done:
             self._finish(self._thread.wait(0))
 
-    def _finish(self, joined):
+    def cancel(self):
+        """Detach if the waiting event loop exits before the worker."""
+        if self._done:
+            return
         self._done = True
+        self._callback = None
         self._deadline.stop()
         self._check_timer.stop()
         self._thread.finished.disconnect(self._check)
-        callback, self._callback = self._callback, None
-        try:
-            callback(joined)
-        finally:
-            self.deleteLater()
+        self.deleteLater()
+
+    def _finish(self, joined):
+        callback = self._callback
+        self.cancel()
+        callback(joined)

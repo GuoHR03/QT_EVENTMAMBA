@@ -13,9 +13,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from backend.settings import performance_enabled
 from backend.playback_config import PlaybackConfig
-from backend.event_processing import normalize_roi
-from backend.qt_thread_wait import ui_thread_wait_in_progress
 
 from .bootstrap import app_resource_path
 from .camera_ui_coordinator import CameraUiCoordinator, CameraUiPorts, REPLAY_SPEEDS
@@ -77,9 +76,8 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         self.controller = AppController(self.settings)
         self.ini30_ground_truth = Ini30GroundTruthOverlay()
         self._weight_file_display_name = None
-        self._camera_action_busy = False
         self._deferred_close_requested = False
-        self._model_catalog_messages = []
+        self.view_state = MainViewState(self)
         self.model_selection = ModelSelectionCoordinator(
             ModelSelectionPorts(
                 controller=self.controller,
@@ -92,10 +90,9 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
             )
         )
         self._configure_inference_runtime_ui()
-        self.view_state = MainViewState(self)
         self.predictions = PredictionState(interval_ms=20)
         self.prediction_log_throttle = PredictionLogThrottle(interval_s=1.0)
-        self.performance_metrics = PerformanceMetrics(window_s=5.0)
+        self.performance_metrics = PerformanceMetrics(window_s=5.0) if performance_enabled() else None
         self.playback_progress = PlaybackProgressState()
         self.inference_operations = InferenceOperationState()
         self.viewport_presenter = EventViewportPresenter(
@@ -111,8 +108,16 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
                 input_file_label=self.input_file_label,
                 set_status_chip=self._set_status_chip,
                 frame_overlays=(self.ini30_ground_truth,),
+                on_overlay=self.performance_metrics.record_overlay if self.performance_metrics else None,
             )
         )
+        self.shutdown = ApplicationShutdownCoordinator(
+            self.controller,
+            self.inference_operations,
+        )
+
+        self._inference_health_timer = QTimer(self)
+        self._inference_health_timer.setInterval(1000)
         self.camera_ui = CameraUiCoordinator(
             CameraUiPorts(
                 controller=self.controller,
@@ -126,16 +131,15 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
                 playback_progress_slider=self.playback_progress_slider,
                 playback_time_label=self.playback_time_label,
                 choose_input_file=self._choose_input_file,
-                process_events=QApplication.processEvents,
+                window_enabled=self.isEnabled,
+                set_window_enabled=self.setEnabled,
+                shutdown_pending=lambda: self.shutdown.pending,
+                close_requested=lambda: self._deferred_close_requested,
+                pause_health_check=self._inference_health_timer.stop,
+                resume_health_check=self._inference_health_timer.start,
+                recover=lambda message: self.settings_ui.recover_after_camera_failure(message),
             )
         )
-        self.shutdown = ApplicationShutdownCoordinator(
-            self.controller,
-            self.inference_operations,
-        )
-
-        self._inference_health_timer = QTimer(self)
-        self._inference_health_timer.setInterval(1000)
         self.inference_operation_coordinator = InferenceOperationCoordinator(
             InferenceUiPorts(
                 parent=self,
@@ -173,7 +177,6 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
                 append_log=self.append_log,
                 set_runtime_status=self.set_runtime_status,
                 warn=lambda title, message: QMessageBox.warning(self, title, message),
-                process_events=QApplication.processEvents,
             )
         )
 
@@ -189,13 +192,11 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         )
         self._connect_signals()
         self._init_view_state()
-        for message in self._model_catalog_messages:
-            self.append_log(message, "warning")
         self._inference_health_timer.start()
-        self._performance_timer = QTimer(self)
-        self._performance_timer.setInterval(5000)
-        self._performance_timer.timeout.connect(self._report_performance)
-        self._performance_timer.start()
+        if self.performance_metrics is not None:
+            self._performance_timer = QTimer(self)
+            self._performance_timer.timeout.connect(self._report_performance)
+            self._performance_timer.start(5000)
 
     def _configure_inference_runtime_ui(self):
         self.model_selection.populate()
@@ -215,10 +216,7 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         )
 
     def _report_catalog_problem(self, message):
-        if hasattr(self, "view_state"):
-            self.append_log(message, "warning")
-        else:
-            self._model_catalog_messages.append(message)
+        self.append_log(message, "warning")
 
     def _connect_signals(self):
         self.start_camera_button.clicked.connect(self.toggle_camera)
@@ -243,10 +241,11 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         self.restart_model_button.clicked.connect(self.inference_operation_coordinator.restart_model)
         self.live_camera_button.clicked.connect(self.select_live_camera)
         self.select_input_file_button.clicked.connect(self.select_input_file)
+        self.prediction_checkbox.toggled.connect(self.viewport_presenter.set_prediction_visible)
         self.ground_truth_button.toggled.connect(self._toggle_ground_truth)
         self.playback_progress_slider.sliderPressed.connect(self.camera_ui.begin_progress_drag)
         self.playback_progress_slider.sliderMoved.connect(self.camera_ui.preview_progress_drag)
-        self.playback_progress_slider.sliderReleased.connect(self._finish_progress_drag)
+        self.playback_progress_slider.sliderReleased.connect(self.camera_ui.finish_progress_drag)
         self.clear_log_button.clicked.connect(self.log_text_edit.clear)
         self.log_toggle_button.clicked.connect(self._toggle_log_panel)
         self.settings_panel_button.toggled.connect(self._set_control_panel_visible)
@@ -377,6 +376,8 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
     @staticmethod
     def _set_status_chip(label, text, state):
         label.setText(str(text))
+        if label.property("statusState") == state:
+            return
         label.setProperty("statusState", state)
         label.style().unpolish(label)
         label.style().polish(label)
@@ -403,14 +404,14 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         QTimer.singleShot(0, self._fit_event_view)
 
     def toggle_camera(self):
-        if self.controller.is_camera_running():
-            return self.stop_camera()
-        return self._run_camera_action(self.camera_ui.toggle_camera)
+        return self.camera_ui.toggle_camera()
 
     def toggle_recording(self):
-        return self._run_camera_action(self.camera_ui.toggle_recording)
+        return self.camera_ui.run_action(self.camera_ui.toggle_recording)
 
     def _display_image_with_prediction(self, cv_img, img_timestamp):
+        if self.performance_metrics is None:
+            return self.viewport_presenter.display_image(cv_img, img_timestamp)
         started = time.perf_counter()
         try:
             return self.viewport_presenter.display_image(cv_img, img_timestamp)
@@ -460,7 +461,7 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
             self.append_log(snapshot.format_log(), "info")
 
     def closeEvent(self, event):
-        if self._camera_action_busy or ui_thread_wait_in_progress():
+        if self.camera_ui.blocked:
             event.ignore()
             if not self._deferred_close_requested:
                 self._deferred_close_requested = True
@@ -475,7 +476,6 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         if self.shutdown.begin():
             self.setEnabled(False)
             self._inference_health_timer.stop()
-            self._performance_timer.stop()
 
         if self._inference_operation_is_running():
             worker = self.inference_operations.worker
@@ -496,7 +496,7 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         self._begin_close_cleanup()
 
     def _retry_deferred_close(self):
-        if self._camera_action_busy or ui_thread_wait_in_progress():
+        if self.camera_ui.blocked:
             QTimer.singleShot(25, self._retry_deferred_close)
             return
         self._deferred_close_requested = False
@@ -514,7 +514,6 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
                 self.shutdown.abort(str(error))
                 self.setEnabled(True)
                 self._inference_health_timer.start()
-                self._performance_timer.start()
                 return
             def network_stopped(network_error):
                 self._close_camera_pending = False
@@ -523,7 +522,6 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
                     self.append_log(str(network_error), "error")
                     self.setEnabled(True)
                     self._inference_health_timer.start()
-                    self._performance_timer.start()
                     return
                 self._finish_close_cleanup()
             try:
@@ -547,7 +545,6 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
             self.shutdown.abort()
             self.setEnabled(True)
             self._inference_health_timer.start()
-            self._performance_timer.start()
             self.view_state.set_model_error()
             return
 
@@ -565,7 +562,6 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
                 self.shutdown.abort("无法启动关闭清理任务")
                 self.setEnabled(True)
                 self._inference_health_timer.start()
-                self._performance_timer.start()
                 self.view_state.set_model_error()
 
     def _complete_close(self):
@@ -573,76 +569,22 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         QTimer.singleShot(0, self.close)
 
     def update_replay_speed(self):
-        return self._run_camera_action(self.camera_ui.update_replay_speed)
+        return self.camera_ui.run_action(self.camera_ui.update_replay_speed)
 
     def update_display_settings(self):
-        return self._run_camera_action(self.camera_ui.update_display_settings)
+        return self.camera_ui.run_action(self.camera_ui.update_display_settings)
 
     def handle_playback_finished(self):
-        return self._run_camera_transition(self.camera_ui.handle_playback_finished, preserve_error=True)
+        return self.camera_ui.handle_playback_finished()
 
     def stop_camera(self):
-        return self._run_camera_transition(self.camera_ui.stop_camera)
+        return self.camera_ui.stop_camera()
 
     def select_live_camera(self):
-        if not source_is_file(self.controller):
-            return self._run_camera_action(self.camera_ui.select_live_camera)
-        return self._run_camera_transition(self.camera_ui.select_live_camera, restart=True)
+        return self.camera_ui.select_live_camera()
 
     def select_input_file(self):
-        def choose():
-            file_path = self._choose_input_file()
-            if file_path:
-                QTimer.singleShot(0, lambda: self._run_camera_transition(
-                    lambda: self.camera_ui.apply_input_file(file_path), restart=True))
-        return self._run_camera_action(choose)
-
-    def _run_camera_transition(self, action, restart=False, preserve_error=False):
-        if self._camera_action_busy or self.shutdown.pending or ui_thread_wait_in_progress():
-            return
-        was_running = self.controller.is_camera_running()
-        self._camera_action_busy = True
-        previous_enabled = self.isEnabled()
-        self.setEnabled(False)
-        self._inference_health_timer.stop()
-
-        def stopped(error):
-            try:
-                if error is not None:
-                    raise error
-                if not self._deferred_close_requested:
-                    action()
-                    if restart and was_running:
-                        self.controller.start_camera()
-                        self.camera_ui.refresh_camera_view_state()
-            except Exception as exc:
-                self.settings_ui.recover_after_camera_failure(str(exc))
-            finally:
-                self._camera_action_busy = False
-                if not self.shutdown.pending:
-                    self.setEnabled(previous_enabled)
-                    self._inference_health_timer.start()
-
-        try:
-            self.controller.stop_camera_async(stopped, preserve_error=preserve_error)
-        except Exception as exc:
-            stopped(exc)
-
-    def _run_camera_action(self, action):
-        if self._camera_action_busy or ui_thread_wait_in_progress():
-            return None
-        self._camera_action_busy = True
-        previous_enabled = self.isEnabled()
-        self.setEnabled(False)
-        try:
-            return action()
-        except Exception as exc:
-            self.settings_ui.recover_after_camera_failure(str(exc))
-            return None
-        finally:
-            self._camera_action_busy = False
-            if not self.shutdown.pending:
-                self.setEnabled(previous_enabled)
+        return self.camera_ui.select_input_file()
 
     def _choose_input_file(self):
         file_path = choose_input_file(
@@ -685,9 +627,10 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
         self.preference_store.save_window_geometry(self)
 
     def select_weight_file(self):
-        result = self.inference_operation_coordinator.select_weight_file()
-        self.model_selection.sync_selected_model()
-        return result
+        applied = self.inference_operation_coordinator.select_weight_file()
+        if applied:
+            self.model_selection.sync_selected_model()
+        return applied
 
     def _inference_operation_is_running(self):
         # Keep the UI operation busy until its queued success/failure and
@@ -702,19 +645,9 @@ class MainWindow(MainWindowLayoutMixin, QWidget):
 
     def on_settings_confirmed(self, roi, mode, filter_type, threshold_us):
         action = lambda: self.settings_ui.apply(roi, mode, filter_type, threshold_us)
-        frame_size = self.viewport_presenter.frame_size
-        valid_roi = roi is None or frame_size is None or normalize_roi(roi, *frame_size) is not None
-        if (valid_roi and self.controller.is_camera_running()
-                and not source_is_file(self.controller) and roi != self.settings.roi):
-            return self._run_camera_transition(action, restart=True)
-        return self._run_camera_action(action)
-
-    def _finish_progress_drag(self):
-        if not self.controller.is_camera_running():
-            return
-        fraction = self._run_camera_action(self.camera_ui.prepare_progress_seek)
-        if fraction is not None:
-            return self._run_camera_transition(lambda: self.controller.resume_playback_at(fraction))
+        if self.settings_ui.requires_camera_restart(roi):
+            return self.camera_ui.transition(action, restart=True)
+        return self.camera_ui.run_action(action)
 
     def _reset_playback_progress(self):
         return self.camera_ui.reset_playback_progress()

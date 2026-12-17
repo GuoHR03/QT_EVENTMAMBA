@@ -6,6 +6,8 @@ import pytest
 from backend.event_processing import (
     EVENT_CD_DTYPE,
     build_inference_payload,
+    downsample_crop_normalize_events,
+    downsample_normalize_events,
     downsample_roi_normalize_events,
     event_time_field,
     filter_events_by_roi,
@@ -146,6 +148,105 @@ def test_replace_oldest_nowait_replaces_oldest_when_full():
 
 def test_replace_oldest_nowait_handles_missing_queue():
     assert replace_oldest_nowait(None, "new") is False
+
+
+def test_retry_if_consumer_empties_full_queue():
+    class DrainedQueue(queue.Queue):
+        def put_nowait(self, item):
+            if self.full():
+                self.get_nowait()
+                raise queue.Full
+            super().put_nowait(item)
+
+    target = DrainedQueue(1)
+    target.put("old")
+    assert replace_oldest_nowait(target, "new")
+    assert target.get_nowait() == "new"
+
+
+def test_atomic_queue_retains_controls_and_accounts_for_eviction():
+    from backend.event_processing import LatestQueue
+    from backend.inference_worker_control import INFERENCE_STOP_SIGNAL
+
+    for control in ({"msg_type": "CONFIG"}, INFERENCE_STOP_SIGNAL):
+        target = LatestQueue(2)
+        for value in range(3):
+            assert put_latest(target, value)
+        assert target.get_nowait() == 1
+        target.task_done()
+        target.put_nowait(control)
+        assert not put_latest(target, 3)
+        assert target.get_nowait() == 2
+        target.task_done()
+        assert target.get_nowait() is control
+        target.task_done()
+        assert target.unfinished_tasks == 0
+        assert target.empty()
+
+
+@pytest.mark.parametrize("mode", ["crop", "roi", "full"])
+@pytest.mark.parametrize("constant_time", [True, False])
+def test_early_sampling_matches_full_window_normalization(mode, constant_time):
+    events = np.zeros(8192, dtype=EVENT_CD_DTYPE)
+    rows = np.arange(len(events))
+    events["x"] = rows % 320
+    events["y"] = rows % 240
+    events["t"] = 2**43 + (0 if constant_time else rows)
+    roi = (30, 10, 200, 120) if mode == "roi" else None
+    matrix = np.column_stack((events["x"], events["y"], events["t"]))
+    if roi:
+        x, y, t = downsample_roi_normalize_events(matrix, roi)
+    elif mode == "full":
+        x, y, t = downsample_normalize_events(matrix, 320, 240)
+    else:
+        x, y, t = downsample_crop_normalize_events(matrix, 320, 240)
+    indices = np.sort(np.random.default_rng(42).choice(len(x), 1024, replace=False))
+    expected = np.column_stack((t, x, y))[indices].astype(np.float32)
+    payload = build_inference_payload(
+        events, 320, 240, roi, mode, rng=np.random.default_rng(42)
+    )
+    np.testing.assert_array_equal(payload["data"], expected)
+    assert payload["timestamp"] == events["t"][-1]
+    assert payload["cropped"] == (mode != "full")
+
+
+@pytest.mark.parametrize("width", [320, 640, 1280, 346])
+def test_sampled_crop_matches_scaled_boundary_columns(width):
+    left = int(np.ceil(96 * width / 640))
+    right = int(np.ceil(608 * width / 640))
+    events = np.zeros(4096, dtype=EVENT_CD_DTYPE)
+    events["x"] = np.tile([left - 1, left, right - 1, right], 1024)
+    events["t"] = np.arange(len(events))
+    x, y, t = downsample_crop_normalize_events(
+        np.column_stack((events["x"], events["y"], events["t"])), width, 480,
+    )
+    indices = np.sort(np.random.default_rng(17).choice(len(x), 1024, replace=False))
+    expected = np.column_stack((t, x, y))[indices].astype(np.float32)
+    result = build_inference_payload(events, width, 480, rng=np.random.default_rng(17))
+    np.testing.assert_array_equal(result["data"], expected)
+
+
+def test_early_sampling_preserves_exact_crop_capacity():
+    events = np.zeros(1026, dtype=EVENT_CD_DTYPE)
+    events["x"] = 96
+    events["x"][:2] = [95, 608]
+    assert build_inference_payload(events, 640, 480)["data"].shape == (1024, 3)
+    assert build_inference_payload(events[:-1], 640, 480) is None
+
+
+def test_atomic_discard_preserves_controls_and_task_accounting():
+    from backend.event_processing import LatestQueue
+    from backend.inference_worker_control import INFERENCE_STOP_SIGNAL
+
+    target = LatestQueue(3)
+    for item in (1, 2, INFERENCE_STOP_SIGNAL):
+        target.put_nowait(item)
+    target.discard_except(lambda item: item is INFERENCE_STOP_SIGNAL)
+    assert target.unfinished_tasks == 1
+    assert not target.publish(3)
+    assert target.get_nowait() is INFERENCE_STOP_SIGNAL
+    target.task_done()
+    assert target.unfinished_tasks == 0
 
 
 def test_build_inference_payload_returns_none_when_too_few_points():

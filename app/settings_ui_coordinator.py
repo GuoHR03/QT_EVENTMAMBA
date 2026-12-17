@@ -3,8 +3,7 @@
 from dataclasses import dataclass
 from typing import Callable, Optional, Protocol, Tuple
 
-from backend.event_processing import normalize_roi
-from backend.playback_config import PlaybackConfig
+from backend.playback_config import PlaybackConfig, normalize_roi
 
 from .controller_ports import CameraView, Roi, SettingsController
 from .log_formatter import mode_display_name, noise_settings_message, roi_settings_message
@@ -43,7 +42,6 @@ class SettingsUiPorts:
     append_log: Callable[[str, str], None]
     set_runtime_status: Callable[[str, str, str], None]
     warn: Callable[[str, str], None]
-    process_events: Callable[[], None]
 
 
 class SettingsUiCoordinator:
@@ -61,13 +59,20 @@ class SettingsUiCoordinator:
         if ports.controller.is_inference_running():
             ports.restart_inference()
 
+    def _valid_roi(self, roi: Roi) -> bool:
+        size = self.ports.frame_size()
+        return roi is None or size is None or normalize_roi(roi, *size) is not None
+
+    def requires_camera_restart(self, roi: Roi) -> bool:
+        ports = self.ports
+        return (roi != ports.settings.roi and self._valid_roi(roi)
+                and ports.controller.is_camera_running() and not source_is_file(ports.controller))
+
     def apply(self, roi: Roi, mode: str, filter_type: str, threshold_us: int) -> None:
         ports = self.ports
-        frame_size = ports.frame_size()
-        if roi is not None and frame_size is not None:
-            if normalize_roi(roi, *frame_size) is None:
-                ports.warn("区域无效", "ROI 与当前图像没有交集，请检查 X、Y、宽度和高度。")
-                return
+        if not self._valid_roi(roi):
+            ports.warn("区域无效", "ROI 与当前图像没有交集，请检查 X、Y、宽度和高度。")
+            return
 
         mode_changed = mode != ports.settings.prediction_mode
         previous_roi = ports.settings.roi

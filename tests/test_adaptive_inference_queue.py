@@ -26,7 +26,6 @@ def test_healthy_queue_keeps_fifo_order():
 
     assert consumer.select(first) is first
     assert target.get_nowait() is second
-    assert consumer.dropped_windows == 0
 
 
 def test_backlog_is_coalesced_to_the_freshest_window():
@@ -43,7 +42,6 @@ def test_backlog_is_coalesced_to_the_freshest_window():
 
     assert selected is queued[-1]
     assert target.empty()
-    assert consumer.dropped_windows == 3
     assert consumer.arrival_ewma_s == pytest.approx(0.02)
 
 
@@ -61,7 +59,7 @@ def test_slow_processing_coalesces_even_one_pending_window():
     selected = consumer.select(_window(3, 20.04))
 
     assert selected is latest
-    assert consumer.dropped_windows == 1
+    assert target.empty()
 
 
 def test_old_window_is_coalesced_using_adaptive_freshness_budget():
@@ -90,4 +88,4 @@ def test_stop_signal_is_selected_immediately():
     consumer = AdaptiveInferenceQueueConsumer(queue.Queue(), STOP)
 
     assert consumer.select(STOP) is STOP
-    assert consumer.selected_windows == 0
+    assert consumer.arrival_ewma_s is None

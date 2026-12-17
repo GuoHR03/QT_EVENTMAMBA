@@ -6,7 +6,7 @@ from PyQt6.QtCore import QPointF
 from PyQt6.QtGui import QColor, QPainter, QPen
 
 from backend.ellipse_geometry import transform_ellipse_axes as _transform_ellipse_axes
-from backend.event_processing import normalize_roi
+from backend.playback_config import normalize_roi
 
 
 LEGACY_RESULT_MARKER = "输出结果为："
@@ -52,22 +52,15 @@ def format_prediction_log(result, mode_display_names):
 
 
 def select_prediction_for_frame(prediction_buffer, frame_timestamp, interval_ms, max_age_us=200000):
-    frame_end_time = frame_timestamp
-    frame_start_time = frame_end_time - int(interval_ms * 1000)
-
-    for ts_key in list(prediction_buffer.keys()):
-        if ts_key < frame_end_time - max_age_us:
-            del prediction_buffer[ts_key]
-
-    matched = None
-    for ts_key in sorted(prediction_buffer.keys()):
-        if frame_start_time <= ts_key <= frame_end_time:
-            matched = prediction_buffer[ts_key]
-            break
-        if ts_key <= frame_end_time:
-            matched = prediction_buffer[ts_key]
-
-    return matched
+    # Keep interval_ms for callers using the original API. Prefer the newest
+    # causal prediction, including an exact match, even across window edges.
+    latest = None
+    for timestamp in list(prediction_buffer):
+        if timestamp < frame_timestamp - max_age_us:
+            del prediction_buffer[timestamp]
+        elif timestamp <= frame_timestamp and (latest is None or timestamp > latest):
+            latest = timestamp
+    return prediction_buffer[latest] if latest is not None else None
 
 
 def draw_prediction(q_img, sample, width, height, current_roi):
@@ -75,7 +68,7 @@ def draw_prediction(q_img, sample, width, height, current_roi):
     frame_roi = normalize_roi(roi, width, height)
     pixel = map_prediction_to_pixel(sample, width, height, frame_roi)
     if pixel is None:
-        return
+        return False
 
     px, py = pixel
     painter = QPainter(q_img)
@@ -102,7 +95,7 @@ def draw_prediction(q_img, sample, width, height, current_roi):
     else:
         painter.drawEllipse(px - 8, py - 8, 16, 16)
 
-    painter.end()
+    return painter.end()
 
 
 def map_prediction_to_pixel(sample, width, height, current_roi):

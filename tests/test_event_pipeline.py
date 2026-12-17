@@ -58,6 +58,29 @@ def test_fragmented_windows_match_single_batch_and_survive_later_input():
         np.testing.assert_array_equal(left, right)
 
 
+def test_dense_fragmented_window_preserves_fields_and_duplicate_boundary_events():
+    slicer = EventWindowSlicer(20000)
+    index = np.arange(90000, dtype=np.int64)
+    events = np.empty(len(index), dtype=EVENT_CD_DTYPE)
+    events["t"] = 2**40 + index // 3
+    events["x"] = index % 1280
+    events["y"] = index % 720
+    events["p"] = index % 2
+    assert slicer.consume(events[:31000]) == []
+    first, = slicer.consume(events[31000:])
+    assert first.dtype == EVENT_CD_DTYPE
+    assert first.tobytes() == events[:60000].tobytes()
+    assert slicer.buffer.tobytes() == events[60000:].tobytes()
+
+
+def test_fragmented_window_accepts_nonstandard_event_layout():
+    slicer = EventWindowSlicer(20)
+    events = np.array([(1, 0), (2, 10), (3, 20)], dtype=[("id", "u4"), ("t", "i8")])
+    assert slicer.consume(events[:1]) == []
+    first, = slicer.consume(events[1:])
+    np.testing.assert_array_equal(first, events[:2])
+
+
 def test_fragmented_window_finishes_before_large_timestamp_gap():
     slicer = EventWindowSlicer(20)
     events = np.zeros(5, dtype=EVENT_CD_DTYPE)

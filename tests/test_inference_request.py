@@ -95,14 +95,17 @@ def test_process_inference_request_returns_prediction_for_events():
     assert response["values"] == [1.0, 2.0]
     assert response["cropped"] is False
     assert response["mode"] == "center"
-    assert response["inference_ms"] >= 0.0
+    assert "inference_ms" not in response
+    assert "stage_ms" not in response
     assert predictor.predictor.last_event_data.tolist() == [[1.0, 2.0, 3.0]]
 
 
-def test_prediction_includes_optional_stage_timings():
+def test_prediction_includes_optional_stage_timings(monkeypatch):
+    monkeypatch.setenv("UI_EVENT_PERFORMANCE", "1")
     predictor = FakePredictor()
     predictor.predictor.last_stage_ms = {"sampling": 2.0, "model": 3.0, "decode": 1.0}
     response = process_inference_request(predictor, {"data": [[1, 2, 3]]})
+    assert response["inference_ms"] >= 0.0
     assert response["stage_ms"] == predictor.predictor.last_stage_ms
     assert response["stage_ms"] is not predictor.predictor.last_stage_ms
 

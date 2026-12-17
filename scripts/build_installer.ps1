@@ -68,7 +68,14 @@ $MetavisionRuntimeFiles = @(
     "lib\metavision\hal\plugins\metavision_psee_hw_layer.dll"
 )
 $PointNetCatalog = Get-Content -LiteralPath (Join-Path $ArtifactSourceDir "pointnet_models.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-$ArtifactNames = @("eventmamba_center.onnx", "pointnet_models.json", "models.md", "manifest.json")
+# Model filenames come from the deployed catalog so packaging never drifts from the UI list.
+$CenterModelName = "eventmamba_center.onnx"
+$DefaultEllipseModel = $PointNetCatalog.models | Where-Object { $_.id -eq "pointnet2_knn_direct" } | Select-Object -First 1
+if (-not $DefaultEllipseModel) {
+    throw "pointnet_models.json must contain the pointnet2_knn_direct deployment"
+}
+$DefaultEllipseModelFile = Split-Path -Leaf $DefaultEllipseModel.path
+$ArtifactNames = @($CenterModelName, "pointnet_models.json", "models.md", "manifest.json")
 $ArtifactNames += @($PointNetCatalog.models | ForEach-Object { Split-Path -Leaf $_.path })
 
 function Assert-FileExists {
@@ -147,19 +154,7 @@ function Assert-PyInstaller {
     }
 }
 
-function Invoke-Checked {
-    param(
-        [string]$Label,
-        [string]$Executable,
-        [string[]]$Arguments
-    )
-
-    Write-Host "==> $Label"
-    & $Executable @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Label failed with exit code $LASTEXITCODE"
-    }
-}
+. (Join-Path $PSScriptRoot "common.ps1")
 
 function Assert-RuntimeContract {
     param(
@@ -396,8 +391,8 @@ Assert-PyInstaller $UiPython "UI environment"
 Assert-PyInstaller $BackendPython "Windows inference environment"
 
 Assert-InferenceArtifacts `
-    -CenterModel (Join-Path $ArtifactSourceDir "eventmamba_center.onnx") `
-    -EllipseModel (Join-Path $ArtifactSourceDir "pointnet2_knn_direct.onnx") `
+    -CenterModel (Join-Path $ArtifactSourceDir $CenterModelName) `
+    -EllipseModel (Join-Path $ArtifactSourceDir $DefaultEllipseModelFile) `
     -EllipseMatrix (Join-Path $ArtifactSourceDir "pointnet_models.json") `
     -CustomOpLibrary $NativeDllSource `
     -ProbeNativeFps
@@ -495,8 +490,8 @@ try {
     $requiredBundleFiles = @(
         $uiExePath,
         (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe"),
-        (Join-Path $artifactDestinationDir "eventmamba_center.onnx"),
-        (Join-Path $artifactDestinationDir "pointnet2_knn_direct.onnx"),
+        (Join-Path $artifactDestinationDir $CenterModelName),
+        (Join-Path $artifactDestinationDir $DefaultEllipseModelFile),
         (Join-Path $artifactDestinationDir "pointnet_models.json"),
         (Join-Path $artifactDestinationDir "manifest.json"),
         $nativeDllDestination,
@@ -511,8 +506,8 @@ try {
         Assert-FileExists $requiredFile "Required release file"
     }
     Assert-InferenceArtifacts `
-        -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center.onnx") `
-        -EllipseModel (Join-Path $artifactDestinationDir "pointnet2_knn_direct.onnx") `
+        -CenterModel (Join-Path $artifactDestinationDir $CenterModelName) `
+        -EllipseModel (Join-Path $artifactDestinationDir $DefaultEllipseModelFile) `
         -EllipseMatrix (Join-Path $artifactDestinationDir "pointnet_models.json") `
         -CustomOpLibrary $nativeDllDestination
     Assert-DirectoryExists (Join-Path $UiBundleDir "_internal\libs\bin") "Bundled Metavision release DLLs"
@@ -547,15 +542,15 @@ try {
 
     Invoke-PackagedBackendSmoke `
         -BackendExecutable (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe") `
-        -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center.onnx") `
-        -EllipseModel (Join-Path $artifactDestinationDir "pointnet2_knn_direct.onnx") `
+        -CenterModel (Join-Path $artifactDestinationDir $CenterModelName) `
+        -EllipseModel (Join-Path $artifactDestinationDir $DefaultEllipseModelFile) `
         -EllipseMatrix (Join-Path $artifactDestinationDir "pointnet_models.json") `
         -CustomOpLibrary $nativeDllDestination `
         -SmokeName "eventmamba"
     foreach ($model in $PointNetCatalog.models) {
         Invoke-PackagedBackendSmoke `
             -BackendExecutable (Join-Path $BackendRuntimeDir "UI_Event_Backend.exe") `
-            -CenterModel (Join-Path $artifactDestinationDir "eventmamba_center.onnx") `
+            -CenterModel (Join-Path $artifactDestinationDir $CenterModelName) `
             -EllipseModel (Join-Path $artifactDestinationDir (Split-Path -Leaf $model.path)) `
             -EllipseMatrix "embedded" `
             -CustomOpLibrary $nativeDllDestination `

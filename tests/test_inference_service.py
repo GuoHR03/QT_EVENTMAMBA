@@ -64,6 +64,7 @@ def _initialize_lifecycle(service, backend_process=None):
     service.frame_queue = object()
     service.prediction_callback = lambda result, timestamp, generation: None
     service.network_thread = None
+    service._network_join = None
     service.backend_process = backend_process
     service._instance_nonce = None
     service._startup_cancelled = threading.Event()
@@ -491,3 +492,42 @@ def test_async_network_stop_keeps_handle_until_join_and_retries(monkeypatch):
     assert results[-1] is None
     assert service.network_thread is None
     assert deleted == [True]
+
+
+def test_async_stop_without_thread_clears_stale_runtime_state(monkeypatch):
+    import queue
+    from PyQt6.QtCore import QTimer
+
+    deferred, results = [], []
+    monkeypatch.setattr(QTimer, "singleShot", lambda _delay, callback: deferred.append(callback))
+    service = InferenceService(queue.Queue())
+    service._backend_ready = True
+    service._set_state(STATE_ERROR, "previous startup failed")
+    service.cancel_start(force=True)
+
+    service.stop_network_async(results.append)
+    assert results == []
+    deferred.pop()()
+
+    assert results == [None]
+    assert service.state == STATE_STOPPED
+    assert service.last_error is None
+    assert not service._backend_ready
+    assert not service._startup_cancelled.is_set()
+    assert not service._cancel_latched
+
+
+
+
+def test_async_stop_during_backend_launch_preserves_cancellation(monkeypatch):
+    import queue
+    from PyQt6.QtCore import QTimer
+
+    deferred = []
+    monkeypatch.setattr(QTimer, "singleShot", lambda _delay, callback: deferred.append(callback))
+    service = InferenceService(queue.Queue())
+    service._begin_backend_operation("start", STATE_STARTING)
+    service.stop_network_async(lambda _error: None)
+    deferred.pop()()
+    assert service.state == STATE_STARTING
+    assert service._startup_cancelled.is_set()

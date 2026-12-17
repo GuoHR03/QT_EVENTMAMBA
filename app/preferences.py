@@ -3,7 +3,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QByteArray, QSettings
 
-from backend.event_processing import normalize_noise_filter_type
+from backend.playback_config import normalize_noise_filter_type
 from backend.settings import DEFAULT_FPS, DEFAULT_NOISE_FILTER_THRESHOLD_US
 
 

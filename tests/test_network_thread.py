@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import zmq
 
 from backend.NetworkThread import NetworkThread
 from backend.protocol import LOCAL_ROI_CONTEXT, LOCAL_TIMING_CONTEXT
@@ -100,7 +101,7 @@ def test_network_generation_drops_old_requests_and_prioritizes_replacement():
 
     new_generation = thread.invalidate_generation()
     assert new_generation != old_generation
-    assert not thread._is_current_generation(old_generation)
+    assert not thread.is_generation_current(old_generation)
 
     config = {"msg_type": "CONFIG", "width": 320, "height": 240}
     thread.replace_pending_payload(config)
@@ -141,35 +142,60 @@ def test_invalidating_generation_discards_only_pre_barrier_queue_items():
     thread.stop()
 
 
-def test_waiting_for_input_does_not_hold_generation_lock():
+def test_waiting_reader_preserves_first_new_payload_and_config(monkeypatch):
+    from backend.event_processing import LatestQueue
+
     entered_get = threading.Event()
-    release_get = threading.Event()
+    pending = LatestQueue(1)
+    wait = pending.not_empty.wait
 
-    class BlockingQueue:
-        def get(self, timeout=None):
-            entered_get.set()
-            release_get.wait(timeout=1)
-            raise queue.Empty
+    def observed_wait(timeout=None):
+        entered_get.set()
+        return wait(timeout=2)
 
-        def get_nowait(self):
-            raise queue.Empty
-
-    thread = NetworkThread(BlockingQueue())
-    reader = threading.Thread(target=thread._get_latest_payload_for_generation)
-    invalidated = threading.Event()
-    invalidator = threading.Thread(
-        target=lambda: (thread.invalidate_generation(), invalidated.set())
-    )
+    monkeypatch.setattr(pending.not_empty, "wait", observed_wait)
+    thread = NetworkThread(pending)
+    received = []
+    reader = threading.Thread(target=lambda: received.append(thread._get_latest_payload_for_generation()))
     reader.start()
     assert entered_get.wait(timeout=1)
-    invalidator.start()
-    try:
-        assert invalidated.wait(timeout=0.1)
-    finally:
-        release_get.set()
-        reader.join(timeout=1)
-        invalidator.join(timeout=1)
-        thread.stop()
+    generation = thread.invalidate_generation()
+    config = {"msg_type": "CONFIG"}
+    thread.replace_pending_payload(config)
+    thread.resume_generation()
+    events = {"msg_type": "EVENTS", "timestamp": 123}
+    assert pending.publish(events)
+    reader.join(timeout=1)
+    assert not reader.is_alive()
+    if received == [(None, None)]:  # Reader woke while paused.
+        received[0] = thread._get_latest_payload_for_generation()
+    assert received == [(config, generation)]
+    assert thread._get_latest_payload_for_generation() == (events, generation)
+    assert pending.empty()
+    thread.stop()
+
+
+def test_waiting_reader_uses_current_generation_after_switch(monkeypatch):
+    pending = queue.Queue()
+    thread = NetworkThread(pending)
+    waiting = threading.Event()
+    wait = pending.not_empty.wait
+
+    def observed_wait(timeout=None):
+        waiting.set()
+        return wait(timeout=2)
+
+    monkeypatch.setattr(pending.not_empty, "wait", observed_wait)
+    received = []
+    reader = threading.Thread(target=lambda: received.append(thread._get_latest_payload_for_generation()))
+    reader.start()
+    assert waiting.wait(1)
+    generation = thread.invalidate_generation()
+    thread.resume_generation()
+    pending.put_nowait("first")
+    reader.join(timeout=1)
+    assert received == [("first", generation)]
+    thread.stop()
 
 
 def test_network_thread_encodes_config_and_events_without_object_serialization():
@@ -272,6 +298,7 @@ def test_network_thread_attaches_latency_breakdown_to_prediction():
         now=1.8,
     )
 
+    assert result[LOCAL_TIMING_CONTEXT] == 1.0
     assert result["latency_ms"] == {
         "window_wait": pytest.approx(100.0),
         "payload_build": pytest.approx(100.0),
@@ -304,4 +331,74 @@ def test_network_thread_rejects_malicious_pickle_response_without_execution(tmp_
         thread._recv_result()
 
     assert not marker.exists()
+    thread.stop()
+
+
+@pytest.mark.parametrize("failure_stage", ["send", "receive"])
+@pytest.mark.parametrize("error_type", [zmq.Again, zmq.ZMQError])
+def test_transport_failure_retries_config_before_events(monkeypatch, failure_stage, error_type):
+    pending = queue.Queue()
+    events = {"msg_type": "EVENTS", "timestamp": 1}
+    config = {"msg_type": "CONFIG", "width": 320, "height": 240}
+    pending.put_nowait(events)
+    thread = NetworkThread(pending)
+    thread.replace_pending_payload(config)
+    sent = []
+    resets = []
+
+    class Context:
+        def term(self):
+            pass
+
+    monkeypatch.setattr("backend.NetworkThread.zmq.Context", Context)
+    monkeypatch.setattr(thread, "_open_socket", lambda: None)
+    monkeypatch.setattr(thread, "_reset_socket", lambda: resets.append(True))
+
+    def send(payload):
+        sent.append(payload)
+        if len(sent) == 1 and failure_stage == "send":
+            raise error_type()
+        if payload is events or len(sent) > 3:
+            thread.stop()
+        return {}
+
+    def receive():
+        if len(sent) == 1 and failure_stage == "receive":
+            raise error_type()
+        return {"msg_type": "STATUS"}
+
+    monkeypatch.setattr(thread, "_send_payload", send)
+    monkeypatch.setattr(thread, "_recv_result", receive)
+    thread.run()
+
+    assert sent == [config, config, events]
+    assert resets == [True]
+
+
+@pytest.mark.parametrize("transition", ["replace", "invalidate", "stop"])
+def test_failed_config_does_not_override_new_session_state(transition):
+    thread = NetworkThread(queue.Queue())
+    old = {"msg_type": "CONFIG", "width": 640}
+    new = {"msg_type": "CONFIG", "width": 320}
+    thread.replace_pending_payload(old)
+    payload, generation = thread._get_latest_payload_for_generation()
+    if transition == "invalidate":
+        thread.invalidate_generation()
+        thread.replace_pending_payload(new)
+        thread.resume_generation()
+    elif transition == "replace":
+        thread.replace_pending_payload(new)
+    else:
+        thread.stop()
+
+    thread._retry_config_if_current(payload, generation)
+
+    assert thread._priority_payload is (None if transition == "stop" else new)
+    thread.stop()
+
+
+def test_failed_event_payload_is_not_retried():
+    thread = NetworkThread(queue.Queue())
+    thread._retry_config_if_current({"msg_type": "EVENTS"}, thread._generation)
+    assert thread._priority_payload is None
     thread.stop()

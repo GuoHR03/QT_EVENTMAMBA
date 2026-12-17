@@ -23,8 +23,6 @@ class AdaptiveInferenceQueueConsumer:
         self.processing_ewma_s = None
         self.arrival_ewma_s = None
         self._last_ready_at = None
-        self.selected_windows = 0
-        self.dropped_windows = 0
 
     def select(self, first_item):
         """Return the next useful item, coalescing backlog only when lagging."""
@@ -34,11 +32,9 @@ class AdaptiveInferenceQueueConsumer:
         self._observe_arrival(first_item)
         pending = self._pending_count()
         if not self._should_coalesce(first_item, pending):
-            self.selected_windows += 1
             return first_item
 
         latest = first_item
-        dropped = 0
         stop_seen = False
         # Bound the drain to the observed snapshot. A producer may keep filling
         # the queue concurrently; an unbounded loop could otherwise starve the
@@ -53,12 +49,9 @@ class AdaptiveInferenceQueueConsumer:
                 continue
             self._observe_arrival(candidate)
             latest = candidate
-            dropped += 1
 
         if stop_seen:
             self._restore_stop_signal()
-        self.selected_windows += 1
-        self.dropped_windows += dropped
         return latest
 
     def observe_processing(self, elapsed_s):

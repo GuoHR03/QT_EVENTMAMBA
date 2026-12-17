@@ -28,3 +28,13 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[[tool.mypy.overrides]]
+module = [
+    "backend.raw_metadata",
+    "backend.source_metadata_service",
+    "backend.h5_source",
+    "backend.h5_replay",
+    "backend.predictor_registry",
+]
+check_untyped_defs = true

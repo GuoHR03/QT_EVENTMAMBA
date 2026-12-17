@@ -4,7 +4,6 @@ from threading import Lock
 from collections import deque
 from dataclasses import dataclass
 import math
-import time
 
 
 @dataclass(frozen=True)
@@ -35,7 +34,7 @@ class LatestFrameMailbox:
 
     def __init__(self, schedule, clock=None):
         self._schedule = schedule
-        self._clock = clock or time.perf_counter
+        self._clock = clock
         self._lock = Lock()
         self._source = None
         self._deliver = None
@@ -44,7 +43,7 @@ class LatestFrameMailbox:
         self._submitted = 0
         self._overwritten = 0
         self._delivered = 0
-        self._wait_samples = deque(maxlen=10000)
+        self._wait_samples = deque(maxlen=10000) if clock is not None else None
 
     def take_metrics(self):
         """Atomically consume interval counters and bounded delivery samples.
@@ -52,6 +51,8 @@ class LatestFrameMailbox:
         Counts span source changes; clearing a source is not an overload drop.
         Wait measures mailbox submission to delivery, not sensor capture age.
         """
+        if self._wait_samples is None:
+            return None
         with self._lock:
             submitted, overwritten, delivered = (
                 self._submitted, self._overwritten, self._delivered
@@ -83,10 +84,12 @@ class LatestFrameMailbox:
         with self._lock:
             if token is not self._source or self._deliver is None:
                 return False
-            self._submitted += 1
-            if self._pending is not None:
-                self._overwritten += 1
-            self._pending = (image, int(timestamp), self._clock())
+            if self._clock is not None:
+                self._submitted += 1
+                if self._pending is not None:
+                    self._overwritten += 1
+                self._submitted_at = self._clock()
+            self._pending = (image, int(timestamp))
             notify = not self._scheduled
             self._scheduled = True
         if notify:
@@ -98,12 +101,12 @@ class LatestFrameMailbox:
             frame = self._pending
             deliver = self._deliver
             self._pending = None
-            if frame is not None and deliver is not None:
+            if frame is not None and self._clock is not None:
                 self._delivered += 1
-                self._wait_samples.append(max(0.0, self._clock() - frame[2]) * 1000.0)
+                self._wait_samples.append(max(0.0, self._clock() - self._submitted_at) * 1000.0)
         try:
             if frame is not None and deliver is not None:
-                deliver(frame[0], frame[1])
+                deliver(*frame)
         finally:
             with self._lock:
                 notify = self._pending is not None

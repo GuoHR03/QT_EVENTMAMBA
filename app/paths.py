@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 from .bootstrap import runtime_dirs
+from backend.recording import default_record_dir as recording_directory
 
 
 def project_root():
@@ -19,9 +20,7 @@ def user_data_root(environ=None):
 
 
 def default_record_dir():
-    if getattr(sys, "frozen", False):
-        return str(user_data_root() / "record")
-    return str(project_root() / "record")
+    return str(recording_directory(project_root()))
 
 
 def default_checkpoint_dir():

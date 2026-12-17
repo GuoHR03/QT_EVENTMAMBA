@@ -10,6 +10,7 @@ class RawRecorder:
         self.clock = clock or time.strftime
         self.output_dir = output_dir
         self.is_recording = False
+        self.last_path = None
 
     def start(self, device):
         if self.is_recording:
@@ -21,14 +22,15 @@ class RawRecorder:
 
         timestamp = self.clock("%Y%m%d_%H%M%S")
         output_dir = self.output_dir
-        if output_dir is None and getattr(sys, "frozen", False):
-            output_dir = _frozen_record_dir()
-        if output_dir is not None:
-            output_dir = Path(output_dir)
-            output_dir.mkdir(parents=True, exist_ok=True)
-        path = _reserve_recording_path(Path(output_dir or "."), timestamp)
+        if output_dir is None:
+            output_dir = default_record_dir()
+        directory = Path(output_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = _reserve_recording_path(directory, timestamp)
         try:
             self.is_recording = bool(events_stream.log_raw_data(str(path)))
+            if self.is_recording:
+                self.last_path = path
         finally:
             if not self.is_recording:
                 # Only remove our empty reservation; retain any SDK output.
@@ -69,8 +71,11 @@ def _reserve_recording_path(directory, timestamp):
             suffix += 1
 
 
-def _frozen_record_dir(environ=None):
-    environ = environ if environ is not None else os.environ
+def default_record_dir(project_root=None):
+    if not getattr(sys, "frozen", False):
+        root = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[1]
+        return root / "record"
+    environ = os.environ
     preferred_root = environ.get("LOCALAPPDATA") or environ.get("APPDATA")
     if preferred_root:
         return Path(preferred_root) / "UI_Event" / "record"

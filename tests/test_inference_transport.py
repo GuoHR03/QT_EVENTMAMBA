@@ -37,6 +37,18 @@ class RetryableNetworkThread:
         self.deleted = True
 
 
+def test_network_stop_waits_for_native_cleanup_after_running_flag_clears():
+    thread = RetryableNetworkThread()
+    thread.running = False
+
+    with pytest.raises(RuntimeError, match="did not stop cooperatively"):
+        stop_network_thread(thread)
+    assert not thread.deleted
+    assert stop_network_thread(thread)
+    assert thread.deleted
+    assert thread.wait_timeouts == [25, 25]
+
+
 def test_network_stop_timeout_retains_handle_for_safe_retry():
     thread = RetryableNetworkThread()
 

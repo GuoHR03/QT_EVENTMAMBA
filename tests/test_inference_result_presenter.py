@@ -6,12 +6,12 @@ from app.prediction_state import PredictionState
 from app.ui_log import PredictionLogThrottle
 
 
-def presenter():
+def presenter(*, diagnostics=True):
     metrics = PerformanceMetrics(clock=lambda: 0.0)
     predictions = PredictionState()
     logs, display = [], []
     handler = InferenceResultPresenter(InferenceResultPorts(
-        predictions=predictions, metrics=metrics,
+        predictions=predictions, metrics=metrics if diagnostics else None,
         log_throttle=PredictionLogThrottle(interval_s=60.0, clock=lambda: 0.0),
         current_mode=lambda: "center",
         append_log=lambda text, level: logs.append((text, level)),
@@ -36,6 +36,33 @@ def test_status_errors_and_invalid_predictions_do_not_inflate_fps(message):
     assert metrics.snapshot(now=1.0).prediction_count == 0
     assert predictions.buffer == {}
     assert logs
+
+
+def test_display_without_metrics_keeps_predictions_device_and_errors():
+    handler, _, predictions, logs, display = presenter(diagnostics=False)
+    handler.handle({"msg_type": "PREDICTION", "values": [.2, .3],
+                    "execution": {"provider": "CUDAExecutionProvider"}}, 100)
+    assert predictions.match_frame(100) is not None
+    assert display and not logs
+    handler.handle({"msg_type": "ERROR", "message": "failed"}, 101)
+    assert logs
+
+
+def test_first_overlay_timing_counts_equal_predictions_once_each():
+    from backend.protocol import LOCAL_TIMING_CONTEXT
+
+    handler, metrics, predictions, _, _ = presenter()
+    for timestamp in (100, 200):
+        handler.handle({"msg_type": "PREDICTION", "values": [.2, .3],
+                        LOCAL_TIMING_CONTEXT: -0.025}, timestamp)
+        sample = predictions.match_frame(timestamp)
+        metrics.record_overlay(sample)
+        metrics.record_overlay(sample)
+        predictions.clear()
+    snapshot = metrics.snapshot(now=1.0)
+    assert snapshot.overlay_count == 2
+    assert snapshot.overlay_p95_ms == snapshot.overlay_p99_ms == 25
+    assert metrics.snapshot(now=6.0).overlay_count == 0
 
 
 def test_valid_prediction_preserves_buffer_latency_and_prediction_count():

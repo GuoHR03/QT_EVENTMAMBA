@@ -165,6 +165,32 @@ def test_aedat4_replay_replaces_full_nn_queue_without_blocking():
     assert queued.dtype == EVENT_CD_DTYPE
 
 
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_aedat4_seek_uses_half_open_ranges_and_keeps_duplicate_last_events(unsupported):
+    epoch = 1_650_000_000_000_000
+    events = np.zeros(7, dtype=EVENT_CD_DTYPE)
+    events["t"] = epoch + np.array([0, 10, 50010, 50010, 50011, 150010, 150010])
+    calls = []
+
+    class RangeReader(FakeReader):
+        def getEventsTimeRange(self, start, end):
+            calls.append((start - epoch, end - epoch))
+            if unsupported:
+                raise RuntimeError("range reads unavailable")
+            return FakeEventBatch(events[(events["t"] >= start) & (events["t"] < end)])
+
+    reader = RangeReader([FakeEventBatch(events)])
+    renderer = FakeFrameGenerator()
+    run_aedat4_replay_loop(reader, make_pipeline(renderer, queue.Queue(), 20000), 30,
+        lambda: True, start_time_us=epoch + 10, seek_end_us=epoch + 150010,
+        now=lambda: 0., sleep=lambda _s: None)
+    np.testing.assert_array_equal(np.concatenate(renderer.frames), events[1:])
+    assert calls[0] == (10, 50010)
+    if not unsupported:
+        assert calls[-1] == (150010, 150011)
+        assert reader.isRunning()  # The sequential cursor was never consumed.
+
+
 def test_aedat4_replay_skips_events_before_start_time_and_reports_progress():
     first = np.array(
         [(1, 2, 1, 100), (3, 4, 0, 40000)],

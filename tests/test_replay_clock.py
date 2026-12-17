@@ -5,8 +5,31 @@ from backend.replay_clock import (
     clamp_fraction,
     frame_interval_us,
     normalize_fps,
+    replay_timer_resolution,
     should_reset_replay_clock,
 )
+
+
+@pytest.mark.parametrize("file_mode, status, expected", [
+    (False, 0, []), (True, 1, ["begin"]), (True, 0, ["begin", "end"]),
+])
+def test_timer_request_is_balanced_even_on_playback_failure(file_mode, status, expected):
+    calls = []
+
+    class Timer:
+        def timeBeginPeriod(self, period):
+            assert period == 1
+            calls.append("begin")
+            return status
+
+        def timeEndPeriod(self, period):
+            assert period == 1
+            calls.append("end")
+
+    with pytest.raises(RuntimeError, match="playback"):
+        with replay_timer_resolution(file_mode, Timer()):
+            raise RuntimeError("playback")
+    assert calls == expected
 
 
 def test_frame_interval_us_uses_default_for_invalid_fps():

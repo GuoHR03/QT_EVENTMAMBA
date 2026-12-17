@@ -1,4 +1,4 @@
-import numpy as np
+from bisect import bisect_left
 
 from backend.event_processing import event_time_field
 
@@ -10,5 +10,5 @@ def split_events_at_time(buffer_events, boundary_time):
     if len(buffer_events) == 0 or int(buffer_events[time_field][-1]) < boundary_time:
         return None, buffer_events, time_field
 
-    split_idx = int(np.searchsorted(buffer_events[time_field], boundary_time))
+    split_idx = bisect_left(buffer_events[time_field], boundary_time)
     return buffer_events[:split_idx], buffer_events[split_idx:], time_field

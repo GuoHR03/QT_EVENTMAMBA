@@ -82,6 +82,7 @@ class NetworkThread(QThread):
                         request_generation,
                     )
                 except zmq.Again:
+                    self._retry_config_if_current(data, request_generation)
                     self._emit_error_once(
                         "通信超时：请确认推理服务已启动",
                         timestamp,
@@ -90,6 +91,7 @@ class NetworkThread(QThread):
                     self._reset_socket()
                 except zmq.ZMQError as exc:
                     if not self._stop_requested.is_set():
+                        self._retry_config_if_current(data, request_generation)
                         self._emit_error_once(
                             f"通信异常：{exc}",
                             timestamp,
@@ -116,15 +118,14 @@ class NetworkThread(QThread):
                 self.context.term()
                 self.context = None
 
-    def _get_latest_payload(self):
-        try:
-            return self.input_queue.get(timeout=0.2)
-        except queue.Empty:
-            return None
-
     def _get_latest_payload_for_generation(self):
-        # Queue.get() may wait for 200 ms.  It must stay outside the lock used
-        # by the UI thread's synchronous invalidate_generation() call.
+        # Wait for readiness without removing an item. Only dequeue under
+        # the generation lock, after checking for a transition and CONFIG.
+        pending = self.input_queue
+        with pending.not_empty:
+            if (not pending.queue and self._priority_payload is None
+                    and not self._stop_requested.is_set()):
+                pending.not_empty.wait(timeout=0.2)
         with self._generation_lock:
             if self._stop_requested.is_set() or not self._generation_enabled.is_set():
                 return None, None
@@ -132,24 +133,10 @@ class NetworkThread(QThread):
                 data = self._priority_payload
                 self._priority_payload = None
                 return data, self._generation
-            generation = self._generation
-
-        data = self._get_latest_payload()
-        if data is None:
-            return None, None
-
-        with self._generation_lock:
-            if (
-                self._stop_requested.is_set()
-                or not self._generation_enabled.is_set()
-                or generation is not self._generation
-            ):
+            try:
+                return pending.get_nowait(), self._generation
+            except queue.Empty:
                 return None, None
-            if self._priority_payload is not None:
-                data = self._priority_payload
-                self._priority_payload = None
-                generation = self._generation
-            return data, generation
 
     def invalidate_generation(self):
         """Discard in-flight replies and pause dequeuing until the new source is ready."""
@@ -165,17 +152,28 @@ class NetworkThread(QThread):
         """Install a control payload that is consumed before queued event data."""
         with self._generation_lock:
             self._priority_payload = payload
+        with self.input_queue.not_empty:
+            self.input_queue.not_empty.notify_all()
+
+    def _retry_config_if_current(self, payload, generation):
+        if not isinstance(payload, dict) or payload.get("msg_type") != "CONFIG":
+            return
+        with self._generation_lock:
+            if (
+                not self._stop_requested.is_set()
+                and self._generation_enabled.is_set()
+                and generation is self._generation
+                and self._priority_payload is None
+            ):
+                self._priority_payload = payload
 
     def resume_generation(self):
         with self._generation_lock:
             self._generation_enabled.set()
 
-    def _is_current_generation(self, generation):
+    def is_generation_current(self, generation):
         with self._generation_lock:
             return generation is self._generation
-
-    def is_generation_current(self, generation):
-        return self._is_current_generation(generation)
 
     def _discard_pending_input(self):
         while True:
@@ -243,6 +241,7 @@ class NetworkThread(QThread):
                 window_ready_at = float(
                     timing.get("window_ready_at", payload_started_at)
                 )
+                result[LOCAL_TIMING_CONTEXT] = window_ready_at
                 round_trip_ms = max(
                     0.0, (response_received_at - request_sent_at) * 1000.0
                 )
@@ -284,10 +283,9 @@ class NetworkThread(QThread):
                 or generation is not self._generation
                 or not self._generation_enabled.is_set()
             ):
-                return False
+                return
             self._last_error = None
         self.result_signal.emit(result, timestamp, generation)
-        return True
 
     def _emit_error_once(self, message, timestamp, generation, allow_paused=False):
         with self._generation_lock:
@@ -305,3 +303,5 @@ class NetworkThread(QThread):
     def stop(self):
         self._stop_requested.set()
         self._generation_enabled.set()
+        with self.input_queue.not_empty:
+            self.input_queue.not_empty.notify_all()

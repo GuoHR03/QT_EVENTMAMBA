@@ -11,6 +11,7 @@ from backend.recording import RawRecorder
 @pytest.fixture(autouse=True)
 def record_in_temporary_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(recording_module, "__file__", str(tmp_path / "project/backend/recording.py"))
 
 
 class FakeEventsStream:
@@ -34,7 +35,7 @@ class FakeDevice:
         return self.stream
 
 
-def test_raw_recorder_starts_with_timestamped_filename():
+def test_raw_recorder_starts_with_timestamped_filename(tmp_path):
     stream = FakeEventsStream()
     recorder = RawRecorder(clock=lambda _: "20260623_120000")
 
@@ -42,7 +43,8 @@ def test_raw_recorder_starts_with_timestamped_filename():
 
     assert started
     assert recorder.is_recording
-    assert stream.started_path == "recording_20260623_120000.raw"
+    assert Path(stream.started_path) == tmp_path / "project/record/recording_20260623_120000.raw"
+    assert recorder.last_path == Path(stream.started_path)
 
 
 def test_frozen_raw_recorder_uses_writable_user_directory(tmp_path, monkeypatch):
@@ -62,6 +64,23 @@ def test_frozen_raw_recorder_uses_writable_user_directory(tmp_path, monkeypatch)
     )
     assert Path(stream.started_path) == expected_path
     assert expected_path.parent.is_dir()
+
+
+def test_recording_status_reports_actual_unique_path_once(tmp_path):
+    from backend.playback_coordinator import PlaybackCoordinator
+
+    stream = FakeEventsStream()
+    messages = []
+    recorder = RawRecorder(clock=lambda _: "20260623_120000", output_dir=tmp_path)
+    coordinator = PlaybackCoordinator(recorder=recorder, status_callback=messages.append)
+    coordinator.device = FakeDevice(stream)
+    for suffix in ("", "_001"):
+        assert coordinator.start_recording()
+        assert coordinator.stop_recording()
+        expected = tmp_path / f"recording_20260623_120000{suffix}.raw"
+        assert messages[-1] == f"录制已保存：{expected}"
+    coordinator.stop_recording()
+    assert len(messages) == 2
 
 
 def test_raw_recorder_stops_stream():

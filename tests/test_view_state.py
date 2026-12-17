@@ -27,6 +27,9 @@ class FakeButton:
     def setProperty(self, name, value):
         self.properties[name] = value
 
+    def property(self, name):
+        return self.properties.get(name)
+
     def style(self):
         return self._style
 
@@ -43,6 +46,14 @@ class FakeLabel:
         self.tooltip = tooltip
 
 
+class FakeCombo:
+    def __init__(self):
+        self.enabled = True
+
+    def setEnabled(self, enabled):
+        self.enabled = enabled
+
+
 class FakeView:
     def __init__(self):
         self.start_camera_button = FakeButton()
@@ -51,6 +62,7 @@ class FakeView:
         self.unload_model_button = FakeButton()
         self.restart_model_button = FakeButton()
         self.select_weight_button = FakeButton()
+        self.deployed_model_combo = FakeCombo()
         self.input_file_label = FakeLabel()
         self.weight_path_label = FakeLabel()
         self.statuses = []
@@ -68,6 +80,17 @@ class FakeView:
         self.weight_paths.append(file_path)
         self.weight_path_label.setText(file_path.rsplit("/", 1)[-1])
         self.weight_path_label.setToolTip(file_path)
+
+
+def test_unchanged_role_skips_style_refresh():
+    from unittest.mock import Mock
+
+    view = FakeView()
+    style = view.start_camera_button._style = Mock()
+    state = MainViewState(view)
+    state.set_camera_running()
+    state.set_camera_running()
+    style.polish.assert_called_once_with(view.start_camera_button)
 
 
 def test_view_state_updates_camera_and_recording_visual_roles():

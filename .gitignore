@@ -60,6 +60,7 @@ scripts/*.ps1
 !scripts/build_installer.ps1
 !scripts/setup_dev.ps1
 !scripts/check.ps1
+!scripts/common.ps1
 
 
 !artifacts/pointnet*.onnx

@@ -18,36 +18,77 @@ H5_EVENT_GROUP_CANDIDATES = (
 )
 
 
+def select_h5_event_fields(names, source="events dataset"):
+    if names is None:
+        names = ()
+    time_key = _first_existing(names, ("t", "ts", "timestamp"))
+    polarity_key = _first_existing(names, ("p", "pol", "polarity"))
+    missing = [key for key in ("x", "y") if key not in names]
+    if time_key is None:
+        missing.append("time")
+    if polarity_key is None:
+        missing.append("polarity")
+    if missing:
+        raise ValueError(f"H5 {source} is missing fields: {', '.join(missing)}")
+    return time_key, polarity_key
+
+
 class H5SplitEventDataset:
     def __init__(self, group):
-        self.group = group
-        self.x_key = _first_existing(group, ("x",))
-        self.y_key = _first_existing(group, ("y",))
-        self.t_key = _first_existing(group, ("t", "ts", "timestamp"))
-        self.p_key = _first_existing(group, ("p", "pol", "polarity"))
-        missing = []
-        if self.x_key is None:
-            missing.append("x")
-        if self.y_key is None:
-            missing.append("y")
-        if self.t_key is None:
-            missing.append("time")
-        if self.p_key is None:
-            missing.append("polarity")
-        if missing:
-            raise ValueError(f"H5 event group is missing fields: {', '.join(missing)}")
+        time_key, polarity_key = select_h5_event_fields(group, "event group")
+        self._fields = {"x": group["x"], "y": group["y"],
+                        "t": group[time_key], "p": group[polarity_key]}
+        if any(getattr(field, "ndim", None) != 1 for field in self._fields.values()):
+            raise ValueError("H5 event fields must be one-dimensional datasets")
+        if len({len(field) for field in self._fields.values()}) != 1:
+            raise ValueError("H5 event fields x/y/t/p must have equal lengths")
         self.dtype = EVENT_CD_DTYPE
+        self.attrs = getattr(group, "attrs", {})
 
     def __len__(self):
-        return len(self.group[self.x_key])
+        return len(self._fields["t"])
+
+    def read_timestamp_at(self, index):
+        values = np.asarray(self._fields["t"][index:index + 1])
+        if not values.size:
+            return None
+        _validate_field("t", values)
+        return int(values[0])
 
     def __getitem__(self, item):
-        events = np.empty(len(self.group[self.x_key][item]), dtype=EVENT_CD_DTYPE)
-        events["x"] = self.group[self.x_key][item]
-        events["y"] = self.group[self.y_key][item]
-        events["t"] = self.group[self.t_key][item]
-        events["p"] = self.group[self.p_key][item]
+        fields = {name: np.asarray(field[item]) for name, field in self._fields.items()}
+        validate_h5_event_fields(fields)
+        events = np.empty(fields["x"].shape, dtype=EVENT_CD_DTYPE)
+        for name, values in fields.items():
+            events[name] = values
         return events
+
+
+def validate_h5_event_fields(fields):
+    """Reject lossy casts before converting external data to the CD ABI."""
+    shape = fields["x"].shape
+    for name, values in fields.items():
+        if values.shape != shape or values.ndim > 1:
+            raise ValueError("H5 event fields must have matching one-dimensional shapes")
+        _validate_field(name, values)
+    times = fields["t"]
+    if times.ndim == 1 and np.any(times[1:] < times[:-1]):
+        raise ValueError("H5 event timestamps must be nondecreasing")
+
+
+def _validate_field(name, values):
+    if values.dtype.kind not in "biuf":
+        raise ValueError(f"H5 event field {name} must be numeric")
+    if values.size == 0:
+        return
+    maximum = {"x": 65535, "y": 65535, "t": (1 << 63) - 1, "p": 1}[name]
+    minimum = -1 if name == "p" else 0
+    # Float64 cannot represent int64's upper bound exactly.
+    upper_invalid = (values >= 2.0 ** 63) if name == "t" and values.dtype.kind == "f" else (values > maximum)
+    if (not np.all(np.isfinite(values)) or np.any(values < minimum)
+            or np.any(upper_invalid)
+            or (values.dtype.kind == "f" and np.any(values != np.floor(values)))):
+        raise ValueError(f"H5 event field {name} contains invalid or out-of-range values")
 
 
 def open_h5_events(h5_file):
@@ -55,18 +96,23 @@ def open_h5_events(h5_file):
         if path in h5_file and hasattr(h5_file[path], "dtype"):
             dataset = h5_file[path]
             if dataset.dtype.names:
+                if dataset.ndim != 1:
+                    raise ValueError("H5 event dataset must be one-dimensional")
                 return dataset
 
+    errors = []
     for path in H5_EVENT_GROUP_CANDIDATES:
         if path in h5_file and not hasattr(h5_file[path], "dtype"):
             try:
                 return H5SplitEventDataset(h5_file[path])
-            except ValueError:
+            except ValueError as exc:
+                errors.append(str(exc))
                 continue
 
     raise ValueError(
         "H5 file does not contain a supported event dataset. "
-        "Expected structured dataset 'events' or 'CD/events', or split datasets x/y/t/p."
+        "Expected structured dataset 'events' or 'CD/events', or split datasets x/y/t/p. "
+        + "; ".join(errors)
     )
 
 
@@ -122,7 +168,13 @@ def _h5_time_key(dtype_names):
 
 
 def _h5_event_time_at(events_dataset, index, time_key):
+    if isinstance(events_dataset, H5SplitEventDataset):
+        return events_dataset.read_timestamp_at(index)
     raw_event = events_dataset[index:index + 1]
     if len(raw_event) == 0:
         return None
-    return int(raw_event[time_key][0])
+    times = np.asarray(raw_event[time_key])
+    if times.ndim != 1:
+        raise ValueError("H5 event timestamps must be one-dimensional")
+    _validate_field("t", times)
+    return int(times[0])

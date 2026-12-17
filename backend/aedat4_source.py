@@ -17,9 +17,10 @@ def run_aedat4_replay_loop(
     wait_for_stop=None,
     sleep=time.sleep,
     now=time.perf_counter,
+    seek_end_us=None,
 ):
     run_event_replay_loop(
-        _event_batches(reader, is_running), event_pipeline, fps, is_running,
+        _event_batches(reader, is_running, start_time_us, seek_end_us), event_pipeline, fps, is_running,
         replay_factor=replay_factor, replay_factor_getter=replay_factor_getter,
         fps_getter=fps_getter, start_time_us=start_time_us,
         progress_callback=progress_callback, wait_for_stop=wait_for_stop,
@@ -27,7 +28,29 @@ def run_aedat4_replay_loop(
     )
 
 
-def _event_batches(reader, is_running):
+def _event_batches(reader, is_running, start_us, end_us):
+    read_range = getattr(reader, "getEventsTimeRange", None)
+    if callable(read_range) and end_us is not None and start_us <= end_us < 2**63 - 1:
+        # dv-processing ranges exclude the upper bound. Include the last
+        # timestamp, and keep individual reads short enough for cancellation.
+        cursor = start_us
+        while is_running() and cursor <= end_us:
+            stop = min(cursor + 50_000, end_us + 1)
+            try:
+                batch = read_range(cursor, stop)
+            except (RuntimeError, TypeError, ValueError, OverflowError):
+                if cursor != start_us:
+                    raise
+                break
+            if batch is None:
+                if cursor == start_us:
+                    break
+            elif not batch.isEmpty():
+                yield to_event_cd(batch.numpy())
+            cursor = stop
+        else:
+            return
+
     while is_running() and reader.isRunning():
         batch = reader.getNextEventBatch()
         if batch is None:

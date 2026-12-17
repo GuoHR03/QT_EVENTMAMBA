@@ -113,6 +113,9 @@ class FakeMetadataService:
         self.scan_requests = []
         self.callback = None
 
+    def cancel_pending(self):
+        pass
+
     def duration_hint(self, input_path):
         return 9000 if input_path else 0
 
@@ -152,6 +155,24 @@ def _service(
         display_dispatcher=ImmediateFrameDispatcher(),
     )
     return service, created_threads, signals
+
+
+def test_progress_updates_cache_only_when_duration_changes_or_source_restarts():
+    metadata = FakeMetadataService()
+    service, threads, signals = _service(metadata)
+    service.set_input_file("events.raw")
+    service.start()
+    for current in range(100):
+        threads[0].progress_signal.emit(current, 9000)
+    threads[0].progress_signal.emit(100, 0)
+    assert signals[3].emissions[-1] == (100, 9000)
+    assert metadata.recorded == [("events.raw", 9000)]
+    threads[0].progress_signal.emit(101, 9500)
+    service.stop()
+    service.start()
+    threads[1].progress_signal.emit(1, 9500)
+    assert metadata.recorded[1:] == [("events.raw", 9500)] * 2
+    service.stop()
 
 
 def test_camera_service_injects_thread_and_metadata_dependencies():
@@ -221,11 +242,44 @@ def test_camera_service_ignores_old_file_duration_callback():
     service.set_input_file("current.raw")
     service._last_progress_current_us = 7000
 
-    service._handle_duration_resolved("old.raw", 10000)
+    service.apply_resolved_duration("old.raw", 10000)
     assert signals[3].emissions == [(0, 0)]
 
-    service._handle_duration_resolved("current.raw", 5000)
+    service.apply_resolved_duration("current.raw", 5000)
     assert signals[3].emissions == [(0, 0), (5000, 5000)]
+
+
+def test_resolved_raw_duration_survives_unknown_progress_and_resets_on_restart():
+    from app.playback_progress import PlaybackProgressState
+
+    metadata = FakeMetadataService()
+    metadata.duration_hint = lambda _path: 0
+    service, threads, signals = _service(metadata)
+    service.set_input_file("events.raw")
+    service.start()
+    threads[0].progress_signal.emit(1000, 0)
+    metadata.callback("events.raw", 10000)
+    threads[0].progress_signal.emit(2000, 0)
+
+    assert signals[3].emissions[-1] == (2000, 10000)
+    assert PlaybackProgressState().update(*signals[3].emissions[-1]).enabled
+
+    service.restart()
+    threads[1].progress_signal.emit(1000, 0)
+    assert signals[3].emissions[-1] == (1000, 0)
+
+
+def test_unknown_progress_is_clamped_to_resolved_duration():
+    service, threads, signals = _service()
+    service.set_input_file("events.raw")
+    service.start()
+    service.apply_resolved_duration("events.raw", 10000, service._source_generation)
+    threads[0].progress_signal.emit(11000, 0)
+    assert signals[3].emissions[-1] == (10000, 10000)
+
+
+
+
 
 
 def test_camera_service_switches_running_file_source_back_to_live_and_resets_state():
@@ -349,7 +403,7 @@ def test_camera_service_forwards_finished_for_current_thread():
     assert signals[2].emissions == [()]
 
 
-def test_old_duration_callback_for_same_file_uses_current_seek_fraction():
+def test_old_duration_callback_for_same_file_is_discarded_after_seek():
     metadata = FakeMetadataService()
     service, threads, signals = _service(metadata)
     service.set_input_file("events.raw")
@@ -358,12 +412,11 @@ def test_old_duration_callback_for_same_file_uses_current_seek_fraction():
     threads[0].progress_signal.emit(8000, 10000)
 
     service.seek(0.25)
+    before = list(signals[3].emissions)
     old_duration_callback("events.raw", 20000)
 
     assert service.last_seek_fraction == 0.25
-    assert service._last_progress_current_us == 5000
-    assert service._last_progress_total_us == 20000
-    assert signals[3].emissions[-1] == (5000, 20000)
+    assert signals[3].emissions == before
 
 
 def test_camera_service_ignores_stale_source_ready_signal():
@@ -495,3 +548,18 @@ def test_async_stop_retains_handle_on_timeout_and_allows_retry(monkeypatch):
     assert results[-1] is None
     assert service.thread is None
     assert thread.deleted
+
+
+def test_metadata_preparation_failure_sets_failed_and_allows_retry():
+    metadata = FakeMetadataService()
+    original = metadata.duration_hint
+    metadata.duration_hint = lambda path: (_ for _ in ()).throw(ValueError("bad metadata"))
+    service, threads, _ = _service(metadata)
+    service.set_input_file("events.raw")
+    with pytest.raises(ValueError, match="bad metadata"):
+        service.start()
+    assert service.state == "failed"
+    assert not threads
+    metadata.duration_hint = original
+    service.start()
+    assert service.state == "running"

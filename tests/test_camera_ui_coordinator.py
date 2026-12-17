@@ -35,6 +35,12 @@ class FakeValueWidget:
     def setProperty(self, name, value):
         setattr(self, name, value)
 
+    def property(self, name):
+        return getattr(self, name, None)
+
+    def style(self):
+        return SimpleNamespace(unpolish=lambda _widget: None, polish=lambda _widget: None)
+
     def blockSignals(self, blocked):
         self.blocked.append(bool(blocked))
 
@@ -83,7 +89,11 @@ class FakeController:
     def toggle_recording(self):
         return self.recording_result
 
-    def seek_playback(self, fraction):
+    def stop_camera_async(self, completed, preserve_error=False):
+        self.stop_camera()
+        completed(None)
+
+    def resume_playback_at(self, fraction):
         self.seek_calls.append(fraction)
 
 
@@ -138,6 +148,15 @@ class FakeWindow:
             clear=lambda: self.calls.append("predictions_cleared")
         )
 
+    def set_runtime_status(self, target, text, state):
+        self.calls.append(("status", target, text, state))
+
+    def set_source_status(self, file_path):
+        self.calls.append(("source", file_path))
+
+    def set_weight_file_display_path(self, file_path):
+        self.calls.append(("weight", file_path))
+
 
 def _coordinator(window):
     return CameraUiCoordinator(
@@ -153,7 +172,13 @@ def _coordinator(window):
             playback_progress_slider=window.playback_progress_slider,
             playback_time_label=window.playback_time_label,
             choose_input_file=lambda: None,
-            process_events=lambda: None,
+            window_enabled=lambda: True,
+            set_window_enabled=lambda _value: None,
+            shutdown_pending=lambda: False,
+            close_requested=lambda: False,
+            pause_health_check=lambda: None,
+            resume_health_check=lambda: None,
+            recover=lambda message: pytest.fail(message),
         )
     )
 
@@ -163,11 +188,15 @@ def test_playback_failure_preserves_error_and_displays_retry_state():
     window.controller.camera_state = "failed"
     window.controller.camera_last_error = "corrupt file"
     stops = []
-    window.controller.stop_camera = lambda **kwargs: stops.append(kwargs)
+    def stop_async(completed, **kwargs):
+        stops.append(kwargs)
+        completed(None)
+    window.controller.stop_camera_async = stop_async
     window.view_state.set_camera_error = lambda: window.calls.append("camera_error")
     coordinator = _coordinator(window)
     coordinator.handle_playback_finished()
     assert stops == [{"preserve_error": True}]
+    assert window.controller.stop_count == 0
     assert window.calls[-1] == "camera_error"
     assert "corrupt file" in window.camera_image_label.text
     assert window.playback_progress_slider.enabled is False
@@ -192,9 +221,31 @@ def test_camera_coordinator_starts_and_stops_through_one_entry_point():
     assert window.camera_image_label.text == "相机未启动"
 
 
+def test_drag_preview_survives_background_progress_until_release():
+    from app.playback_progress import PlaybackProgressState
+
+    window = FakeWindow()
+    window.controller.source_mode = "file"
+    window.controller.running = True
+    window.playback_progress = PlaybackProgressState()
+    coordinator = _coordinator(window)
+    coordinator.handle_playback_progress(0, 4_000_000)
+    coordinator.begin_progress_drag()
+    window.playback_progress_slider.slider_value = 7500
+    coordinator.preview_progress_drag(7500)
+    coordinator.handle_playback_progress(500_000, 4_000_000)
+    assert window.playback_time_label.text == "00:03.000 / 00:04.000"
+    assert window.controller.seek_calls == []
+    coordinator.finish_progress_drag()
+    assert window.controller.seek_calls == [0.75]
+    coordinator.handle_playback_progress(3_200_000, 4_000_000)
+    assert window.playback_progress_slider.slider_value == 8000
+
+
 def test_camera_coordinator_applies_seek_view_and_forwards_fraction():
     window = FakeWindow()
     coordinator = _coordinator(window)
+    window.controller.running = True
 
     coordinator.finish_progress_drag()
 

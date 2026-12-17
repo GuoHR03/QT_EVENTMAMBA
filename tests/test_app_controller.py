@@ -56,6 +56,9 @@ class FakeBackend:
             self.recording = False
         return self.recording_stop_result
 
+    def close_metadata_resources(self):
+        self.lifecycle_calls.append(("close_metadata",))
+
     def stop_camera(self):
         self.lifecycle_calls.append(("stop_camera",))
         self.running = False
@@ -275,4 +278,5 @@ def test_controller_splits_ui_and_backend_close_resources():
         ("stop_camera",),
         ("stop_network",),
         ("stop_backend",),
+        ("close_metadata",),
     ]

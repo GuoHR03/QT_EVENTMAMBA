@@ -1,4 +1,5 @@
-from app.inference_operation_state import INFERENCE_RESTART, INFERENCE_STOP
+from app.inference_operation_state import INFERENCE_RESTART, INFERENCE_STOP, InferenceOperationState
+from app.shutdown_coordinator import ApplicationShutdownCoordinator
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -122,6 +123,16 @@ class FakeWindow:
 def _coordinator(window=None, deferred=None):
     window = window or FakeWindow()
     deferred = [] if deferred is None else deferred
+    state = InferenceOperationState()
+
+    def stop_network(completed):
+        try:
+            window.controller.stop_model_network()
+        except Exception as error:
+            completed(error)
+        else:
+            completed(None)
+
     ports = InferenceUiPorts(
         parent=window,
         controller=window.controller,
@@ -137,10 +148,12 @@ def _coordinator(window=None, deferred=None):
         begin_close_cleanup=window._begin_close_cleanup,
         complete_close=window._complete_close,
         choose_weights_file=lambda: None,
-        shutdown=getattr(window, "shutdown", None),
+        shutdown=ApplicationShutdownCoordinator(window.controller, state),
+        stop_network_async=stop_network,
     )
     coordinator = InferenceOperationCoordinator(
         ports,
+        state=state,
         worker_factory=FakeWorker,
         defer=deferred.append,
     )
@@ -200,11 +213,25 @@ def test_model_picker_uses_explicit_port_without_main_window_access():
         choose_weights_file=lambda: "selected.onnx",
     )
 
-    coordinator.select_weight_file()
+    assert coordinator.select_weight_file()
 
     assert not hasattr(coordinator, "window")
     assert window.controller.selected_weights == "selected.onnx"
     assert ("set_weight_file", ("selected.onnx",)) in window.view_state.calls
+
+
+def test_model_picker_reports_rejection_while_inference_runs():
+    coordinator, window, _deferred = _coordinator()
+    coordinator.ports = replace(
+        coordinator.ports,
+        choose_weights_file=lambda: "other.onnx",
+    )
+    window.controller.inference_state = "running"
+
+    assert not coordinator.select_weight_file()
+
+    assert window.controller.selected_weights is None
+    assert any("请先停止推理服务" in message for message, _level in window.logs)
 
 
 def test_network_start_failure_schedules_backend_cleanup_after_finish():
@@ -234,6 +261,42 @@ def test_close_failure_reopens_window_and_clears_close_state():
     assert not coordinator.state.close_pending
     assert window.enabled_states == [True]
     assert ("timer", "start") in window.logs
+
+
+def test_close_cancellation_uses_shared_recovery_and_keeps_message():
+    coordinator, window, _ = _coordinator()
+    coordinator.ports.shutdown.begin()
+
+    coordinator.handle_cancelled(INFERENCE_CLOSE)
+
+    assert not coordinator.state.close_pending
+    assert window.enabled_states == [True]
+    assert ("关闭清理被取消，窗口保持打开", "warning") in window.logs
+    assert coordinator.ports.shutdown.last_error == "关闭清理被取消"
+
+
+def test_worker_construction_failure_after_async_stop_is_recoverable():
+    coordinator, window, _ = _coordinator()
+    callbacks = []
+    coordinator.ports = replace(coordinator.ports, stop_network_async=callbacks.append)
+    original_factory = coordinator.worker_factory
+
+    def fail(*_args):
+        raise RuntimeError("worker construction failed")
+
+    coordinator.worker_factory = fail
+    coordinator.load_model()
+    callbacks.pop()(None)
+
+    assert not coordinator.busy
+    assert window.mode_control_states[-1] is True
+    assert ("set_model_error", ()) in window.view_state.calls
+    assert any("worker construction failed" in message for message, _ in window.logs)
+
+    coordinator.worker_factory = original_factory
+    coordinator.load_model()
+    callbacks.pop()(None)
+    assert coordinator.state.operation_name == INFERENCE_START
 
 
 def test_async_network_stop_defers_backend_and_keeps_busy():

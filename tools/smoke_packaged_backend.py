@@ -86,6 +86,8 @@ def benchmark_mode(socket, events, mode, repeats):
         started = time.perf_counter()
         response = request_prediction(socket, events, mode)
         roundtrip_times.append((time.perf_counter() - started) * 1000.0)
+        if "inference_ms" not in response:
+            raise RuntimeError("Start the backend with UI_EVENT_PERFORMANCE=1 for --benchmark-repeats")
         inference_times.append(float(response["inference_ms"]))
     other_times = np.subtract(roundtrip_times, inference_times)
     return {

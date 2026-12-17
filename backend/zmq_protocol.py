@@ -40,6 +40,17 @@ def configure_socket_limits(socket):
         pass
 
 
+def _validate_event_array(events):
+    if events.shape != EVENT_SHAPE:
+        raise ZmqProtocolError("EVENTS data has an invalid shape")
+    if events.dtype != EVENT_DTYPE:
+        raise ZmqProtocolError("EVENTS data must use little-endian float32")
+    if not events.flags.c_contiguous:
+        raise ZmqProtocolError("EVENTS data must be C-contiguous")
+    if not np.isfinite(events).all():
+        raise ZmqProtocolError("EVENTS data must contain only finite values")
+
+
 def encode_message(message):
     """Encode one internal message as strict JSON plus an optional event frame."""
     if not isinstance(message, dict):
@@ -59,14 +70,7 @@ def encode_message(message):
         if "data" not in header:
             raise ZmqProtocolError("EVENTS message is missing data")
         events = np.asarray(header.pop("data"))
-        if events.shape != EVENT_SHAPE:
-            raise ZmqProtocolError("EVENTS data has an invalid shape")
-        if events.dtype != EVENT_DTYPE:
-            raise ZmqProtocolError("EVENTS data must use little-endian float32")
-        if not events.flags.c_contiguous:
-            raise ZmqProtocolError("EVENTS data must be C-contiguous")
-        if not np.isfinite(events).all():
-            raise ZmqProtocolError("EVENTS data must contain only finite values")
+        _validate_event_array(events)
         body = events.tobytes(order="C")
         header.update(
             {
@@ -154,7 +158,7 @@ def decode_message(frames):
         body = checked_frames[1]
         if len(body) != EVENT_BODY_BYTES:
             raise ZmqProtocolError("EVENTS body has an invalid length")
-        events = np.frombuffer(body, dtype=EVENT_DTYPE, count=int(np.prod(EVENT_SHAPE)))
+        events = np.frombuffer(body, dtype=EVENT_DTYPE)
         events = events.reshape(EVENT_SHAPE).copy(order="C")
         if not np.isfinite(events).all():
             raise ZmqProtocolError("EVENTS data must contain only finite values")
@@ -181,14 +185,13 @@ def receive_message(socket):
 
 
 def send_request(socket, message):
-    validate_request_message(message)
+    _validate_request_fields(message)
     send_message(socket, message)
 
 
 def receive_request(socket):
     message = receive_message(socket)
-    validate_request_message(message)
-    return message
+    return _validate_request_fields(message)
 
 
 def encode_response(message):
@@ -203,6 +206,14 @@ def receive_response(socket):
 
 
 def validate_request_message(message):
+    _validate_request_fields(message)
+    if message["msg_type"] == "EVENTS":
+        _validate_event_array(message["data"])
+    return message
+
+
+def _validate_request_fields(message):
+    """The wire encoder/decoder checks the array itself once per direction."""
     if not isinstance(message, dict):
         raise ZmqProtocolError("request must be an object")
     msg_type = message.get("msg_type")
@@ -229,14 +240,6 @@ def validate_request_message(message):
     events = message["data"]
     if not isinstance(events, np.ndarray):
         raise ZmqProtocolError("EVENTS data must be a NumPy array")
-    if events.shape != EVENT_SHAPE:
-        raise ZmqProtocolError("EVENTS data has an invalid shape")
-    if events.dtype != EVENT_DTYPE:
-        raise ZmqProtocolError("EVENTS data must use little-endian float32")
-    if not events.flags.c_contiguous:
-        raise ZmqProtocolError("EVENTS data must be C-contiguous")
-    if not np.isfinite(events).all():
-        raise ZmqProtocolError("EVENTS data must contain only finite values")
     timestamp = message["timestamp"]
     if type(timestamp) is not int or timestamp < 0 or timestamp > (2**63 - 1):
         raise ZmqProtocolError("timestamp must be a non-negative int64")

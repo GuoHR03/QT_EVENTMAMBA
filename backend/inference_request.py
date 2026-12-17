@@ -3,7 +3,7 @@ import time
 import numpy as np
 
 from backend.protocol import make_prediction_response, make_status_response
-from backend.settings import DEFAULT_SENSOR_HEIGHT, DEFAULT_SENSOR_WIDTH
+from backend.settings import DEFAULT_SENSOR_HEIGHT, DEFAULT_SENSOR_WIDTH, performance_enabled
 
 
 def parse_event_data(data):
@@ -66,14 +66,14 @@ def process_inference_request(predictor, data):
         return make_config_response(predictor, prediction_mode)
 
     event_data, is_cropped = unpack_events_request(data)
-    started_at = time.perf_counter()
+    started_at = time.perf_counter() if performance_enabled() else None
     result = predictor.predictor.predict(event_data)
-    inference_ms = (time.perf_counter() - started_at) * 1000.0
+    inference_ms = (time.perf_counter() - started_at) * 1000.0 if started_at is not None else None
     return make_prediction_response(
         result,
         cropped=is_cropped,
         mode=predictor.current_mode,
         inference_ms=inference_ms,
-        stage_ms=getattr(predictor.predictor, "last_stage_ms", None),
+        stage_ms=getattr(predictor.predictor, "last_stage_ms", None) if started_at is not None else None,
         execution=getattr(predictor.predictor, "execution_info", None),
     )

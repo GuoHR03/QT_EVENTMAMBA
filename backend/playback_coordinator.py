@@ -5,14 +5,13 @@ from threading import Event, RLock
 
 from backend.camera_source_runner import CameraRunContext
 from backend.event_processing import (
-    normalize_roi,
-    put_latest,
+    LatestQueue,
     replace_oldest_nowait,
 )
 from backend.inference_worker_control import INFERENCE_STOP_SIGNAL
 from backend.noise_filter import NoiseFilterPipeline
-from backend.playback_config import PlaybackConfigController
-from backend.replay_clock import clamp_fraction
+from backend.playback_config import PlaybackConfigController, normalize_roi
+from backend.replay_clock import clamp_fraction, replay_timer_resolution
 from backend.playback_session import PlaybackSession
 from backend.recording import RawRecorder
 from backend.settings import DEFAULT_SENSOR_HEIGHT, DEFAULT_SENSOR_WIDTH
@@ -80,7 +79,7 @@ class PlaybackCoordinator:
         self.playback_start_time_us = 0
         self.playback_end_time_us = 0
 
-        self.inference_queue = queue.Queue(maxsize=10)
+        self.inference_queue = LatestQueue(maxsize=10)
         self.recorder = recorder if recorder is not None else RawRecorder()
         config = self._applied_config
         self.noise_filter = self._noise_filter_factory(
@@ -132,7 +131,8 @@ class PlaybackCoordinator:
             )
             if not self.is_running:
                 self.session.stop()
-            self.session.run()
+            with replay_timer_resolution(bool(self.input_path)):
+                self.session.run()
         finally:
             if self.session is None and self.source is not None:
                 self.source.close()
@@ -195,7 +195,12 @@ class PlaybackCoordinator:
         return self.recorder.start(self.device)
 
     def stop_recording(self):
-        return self.recorder.stop(self.device)
+        was_recording = self.recorder.is_recording
+        stopped = self.recorder.stop(self.device)
+        path = getattr(self.recorder, "last_path", None)
+        if was_recording and stopped and path is not None:
+            self._report_status(f"录制已保存：{path}")
+        return stopped
 
     def roi_tuple(self):
         return self.roi_snapshot()[1]
@@ -256,13 +261,12 @@ class PlaybackCoordinator:
 
     def _publish_inference_payload(self, payload, roi_generation):
         with self._config_update_lock:
-            if not self.analysis_enabled or (
+            if not self.is_running or not self.analysis_enabled or (
                 roi_generation is not None
                 and roi_generation != self._roi_generation
             ):
                 return False
-            put_latest(self.target_queue, payload)
-            return True
+            return replace_oldest_nowait(self.target_queue, payload)
 
     def _publish_inference_window(self, window, roi_generation):
         with self._config_update_lock:
@@ -349,7 +353,10 @@ class PlaybackCoordinator:
 
     def _on_source_frame(self, timestamp_us, frame):
         if self._frame_callback is not None:
-            self._frame_callback(frame.copy(), int(timestamp_us))
+            # SDK renderers may reuse the buffer before Qt displays it.
+            if not getattr(self.renderer, "transfers_frame_ownership", False):
+                frame = frame.copy()
+            self._frame_callback(frame, int(timestamp_us))
 
     def _report_status(self, message):
         LOGGER.info(message)
@@ -375,6 +382,9 @@ def _create_default_inference_worker(*args, **kwargs):
 
 
 def _discard_queue_items(target_queue, preserve):
+    if isinstance(target_queue, LatestQueue):
+        target_queue.discard_except(preserve)
+        return
     if target_queue is None or not hasattr(target_queue, "get_nowait"):
         return
 
@@ -388,7 +398,15 @@ def _discard_queue_items(target_queue, preserve):
             retained.append(item)
 
     for item in retained:
-        try:
-            target_queue.put_nowait(item)
-        except queue.Full:
-            break
+        # A producer may refill the queue between draining and reinserting.
+        # Evict incoming data (never the preserved control message) and retry.
+        for _attempt in range(100):
+            try:
+                target_queue.put_nowait(item)
+                break
+            except queue.Full:
+                try:
+                    target_queue.get_nowait()
+                except queue.Empty:
+                    # A consumer drained the queue; retry the insertion.
+                    continue

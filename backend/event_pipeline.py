@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from dataclasses import dataclass
 import time
 from typing import Any, Optional, Tuple
@@ -6,6 +7,7 @@ import numpy as np
 
 from backend.event_processing import (
     filter_events_by_roi,
+    join_event_batches,
     replace_oldest_nowait,
     to_event_cd,
 )
@@ -37,9 +39,7 @@ class EventWindowSlicer:
         """Materialize unfinished events only for inspection, not on each batch."""
         if not self._parts:
             return None
-        if len(self._parts) == 1:
-            return self._parts[0]
-        return np.concatenate(self._parts)
+        return join_event_batches(self._parts)
 
     def reset(self):
         self.next_boundary_us = None
@@ -47,9 +47,7 @@ class EventWindowSlicer:
 
     def _finish_window(self, chunks):
         if self._parts:
-            chunks.append(
-                self._parts[0] if len(self._parts) == 1 else np.concatenate(self._parts)
-            )
+            chunks.append(join_event_batches(self._parts))
             self._parts.clear()
 
     def consume(self, events, completed_until_us=None):
@@ -67,7 +65,8 @@ class EventWindowSlicer:
                 if int(remaining["t"][-1]) < self.next_boundary_us:
                     self._parts.append(remaining)
                     break
-                split_idx = int(np.searchsorted(remaining["t"], self.next_boundary_us, side="left"))
+                # Scalar search on a strided timestamp field must not pack the whole column.
+                split_idx = bisect_left(remaining["t"], self.next_boundary_us)
                 self._parts.append(remaining[:split_idx])
                 self._finish_window(chunks)
                 remaining = remaining[split_idx:]

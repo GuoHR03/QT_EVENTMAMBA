@@ -34,6 +34,25 @@ def check_ui_timers_continue_while_thread_is_joined():
         worker.wait(1000)
 
 
+def check_wait_does_not_poll_a_running_worker():
+    class Worker(SlowThread):
+        probes = 0
+
+        def wait(self, timeout_ms):
+            if self.isRunning():
+                self.probes += 1
+            return super().wait(timeout_ms)
+
+    worker = Worker()
+    worker.start()
+    try:
+        assert wait_for_thread(worker, 1000)
+        # One fast path and one check after connecting the finished signal.
+        assert worker.probes <= 2
+    finally:
+        worker.wait(1000)
+
+
 def check_timeout_retains_live_thread_and_clears_wait_guard():
     worker = SlowThread()
     worker.start()
@@ -48,9 +67,9 @@ def check_timeout_retains_live_thread_and_clears_wait_guard():
 
 def check_camera_action_blocks_reentry_and_defers_close_until_join_finishes():
     from app.widget import MainWindow
+    from app.camera_ui_coordinator import CameraUiCoordinator
 
     class Window:
-        _camera_action_busy = False
         _deferred_close_requested = False
         enabled = True
         close_count = 0
@@ -70,18 +89,23 @@ def check_camera_action_blocks_reentry_and_defers_close_until_join_finishes():
             MainWindow._retry_deferred_close(self)
 
     window, worker = Window(), SlowThread()
+    window.camera_ui = CameraUiCoordinator(SimpleNamespace(
+        shutdown_pending=lambda: window.shutdown.pending,
+        window_enabled=window.isEnabled,
+        set_window_enabled=window.setEnabled,
+    ))
     attempts = []
     event = SimpleNamespace(ignore=lambda: attempts.append("close deferred"))
 
     def while_waiting():
         assert not window.enabled
-        MainWindow._run_camera_action(window, lambda: attempts.append("reentered"))
+        window.camera_ui.run_action(lambda: attempts.append("reentered"))
         MainWindow.closeEvent(window, event)
 
     worker.start()
     QTimer.singleShot(20, while_waiting)
     try:
-        assert MainWindow._run_camera_action(window, lambda: wait_for_thread(worker, 1000))
+        assert window.camera_ui.run_action(lambda: wait_for_thread(worker, 1000))
         assert window.enabled
         assert attempts == ["close deferred"]
         loop = QEventLoop()
@@ -94,6 +118,7 @@ def check_camera_action_blocks_reentry_and_defers_close_until_join_finishes():
 
 @pytest.mark.parametrize("scenario", [
     "ui_timers_continue_while_thread_is_joined",
+    "wait_does_not_poll_a_running_worker",
     "timeout_retains_live_thread_and_clears_wait_guard",
     "camera_action_blocks_reentry_and_defers_close_until_join_finishes",
 ])

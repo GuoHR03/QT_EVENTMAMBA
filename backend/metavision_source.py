@@ -2,7 +2,8 @@ import logging
 import time
 from threading import Event
 
-from backend.event_processing import normalize_roi
+from backend.playback_config import normalize_roi
+from backend.raw_seek import use_indexed_raw_seek
 from backend.replay_speed import normalize_replay_factor
 
 LOGGER = logging.getLogger(__name__)
@@ -19,11 +20,14 @@ class DynamicReplayEventsIterator:
         replay_factor_getter=None,
         sleep=time.sleep,
         now=time.perf_counter,
+        *,
+        fast_seek=False,
     ):
         self.iterator = events_iterator
         self.replay_factor_getter = replay_factor_getter or (lambda: replay_factor)
         self.sleep = sleep
         self.now = now
+        self.fast_seek = fast_seek
         self._stop_requested = Event()
 
     @property
@@ -45,6 +49,9 @@ class DynamicReplayEventsIterator:
             return
 
         anchor_sensor_time = int(self.start_ts or 0)
+        # The periodic renderer can need the next slice to emit the first
+        # frame. Feed both slices without pacing, then resume the normal clock.
+        warmup_end = anchor_sensor_time + 2 * self.delta_t if self.fast_seek else None
         anchor_real_time = self.now()
         replay_factor = normalize_replay_factor(self.replay_factor_getter())
 
@@ -52,12 +59,14 @@ class DynamicReplayEventsIterator:
             if self._stop_requested.is_set():
                 break
             target_sensor_time = int(self.iterator.get_current_time())
-            anchor_sensor_time, anchor_real_time, replay_factor = self._sleep_until(
-                target_sensor_time,
-                anchor_sensor_time,
-                anchor_real_time,
-                replay_factor,
-            )
+            if warmup_end is not None and target_sensor_time <= warmup_end:
+                anchor_sensor_time = target_sensor_time
+                anchor_real_time = self.now()
+                replay_factor = normalize_replay_factor(self.replay_factor_getter())
+            else:
+                anchor_sensor_time, anchor_real_time, replay_factor = self._sleep_until(
+                    target_sensor_time, anchor_sensor_time, anchor_real_time, replay_factor,
+                )
             if self._stop_requested.is_set():
                 break
             yield events
@@ -100,10 +109,12 @@ def create_metavision_iterator(
     if input_path:
         LOGGER.info("Using Metavision file replay mode")
         base_iterator = EventsIterator(input_path=input_path, start_ts=int(start_ts or 0), delta_t=delta_t_us)
+        use_indexed_raw_seek(base_iterator, input_path, base_iterator.start_ts)
         return DynamicReplayEventsIterator(
             base_iterator,
             replay_factor=replay_factor,
             replay_factor_getter=replay_factor_getter,
+            fast_seek=bool(start_ts) and str(input_path).lower().endswith(".raw"),
         )
     return EventsIterator.from_device(device=device, delta_t=delta_t_us)
 

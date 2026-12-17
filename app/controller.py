@@ -221,4 +221,6 @@ class AppController:
 
     def close_backend_resources(self):
         """Release the blocking backend process; call this from a worker."""
-        return self.unload_model()
+        result = self.unload_model()
+        self.backend.close_metadata_resources()
+        return result

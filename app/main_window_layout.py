@@ -4,6 +4,7 @@ from PyQt6.QtCore import QSize, QTimer, Qt
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -118,6 +119,12 @@ class MainWindowLayoutMixin:
         progress_layout.setSpacing(10)
         progress_layout.addWidget(self.playback_progress_slider, 1)
         progress_layout.addWidget(self.playback_time_label)
+
+        self.prediction_checkbox = QCheckBox("显示预测(&P)", self.playback_progress_widget)
+        self.prediction_checkbox.setChecked(True)
+        self.prediction_checkbox.setToolTip("显示或隐藏预测点和椭圆（Alt+P），不影响模型推理和真实标注")
+        self.prediction_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
+        progress_layout.addWidget(self.prediction_checkbox)
 
         self.settings_panel_button = QPushButton(self.playback_progress_widget)
         self.settings_panel_button.setObjectName("settings_panel_button")

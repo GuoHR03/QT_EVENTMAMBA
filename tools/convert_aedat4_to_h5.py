@@ -13,17 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from backend.event_processing import EVENT_CD_DTYPE, to_event_cd
-from backend.settings import DEFAULT_SENSOR_HEIGHT, DEFAULT_SENSOR_WIDTH
-
-
-def aedat4_resolution(reader):
-    try:
-        resolution = reader.getEventResolution()
-        if isinstance(resolution, tuple):
-            return int(resolution[0]), int(resolution[1])
-        return int(resolution.width), int(resolution.height)
-    except Exception:
-        return DEFAULT_SENSOR_WIDTH, DEFAULT_SENSOR_HEIGHT
+from backend.source_metadata import aedat4_resolution
 
 
 def count_aedat4_events(input_path):

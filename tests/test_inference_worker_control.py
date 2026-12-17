@@ -15,6 +15,13 @@ def test_graceful_inference_stop_preserves_pending_windows():
     assert target_queue.get_nowait() is INFERENCE_STOP_SIGNAL
 
 
+def test_graceful_stop_on_stalled_full_queue_is_bounded():
+    target = queue.Queue(maxsize=1)
+    target.put_nowait("stalled")
+    enqueue_inference_stop(target, discard_pending=False)
+    assert target.get_nowait() is INFERENCE_STOP_SIGNAL
+
+
 def test_immediate_inference_stop_discards_pending_windows():
     target_queue = queue.Queue(maxsize=2)
     target_queue.put_nowait("first")

@@ -59,8 +59,28 @@ class Worker:
         self.stop_count += 1
         self.stop_modes.append(discard_pending)
 
-    def wait(self):
+    def wait(self, timeout_ms=None):
         self.wait_count += 1
+
+
+def test_timeout_releases_source_and_retains_worker_for_cleanup():
+    cleaned = threading.Event()
+
+    class StalledWorker(Worker):
+        def wait(self, timeout_ms=None):
+            if timeout_ms is None:
+                cleaned.set()
+                return True
+            assert timeout_ms == 2000
+            return False
+
+    source = Source()
+    session = PlaybackSession(source, _context(), StalledWorker())
+    with pytest.raises(TimeoutError, match="Inference worker"):
+        session.run()
+    assert session.state == STATE_FAILED
+    assert source.close_count == 1
+    assert cleaned.wait(1)
 
 
 def test_playback_session_owns_source_filter_and_worker_lifecycle():

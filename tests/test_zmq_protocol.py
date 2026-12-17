@@ -62,6 +62,26 @@ def _event_frames(body=None, **metadata_updates):
     return [_json_frame("EVENTS", **metadata), body]
 
 
+def test_wire_checks_finiteness_once_each_way_and_rejects_invalid_arrays(monkeypatch):
+    from unittest.mock import Mock
+
+    finite = Mock(wraps=np.isfinite)
+    monkeypatch.setattr(wire.np, "isfinite", finite)
+    socket = Mock()
+    request = dict(msg_type="EVENTS", data=_event_array(), timestamp=123, cropped=False)
+    wire.send_request(socket, request)
+    assert finite.call_count == 1
+    socket.recv_multipart.return_value = socket.send_multipart.call_args[0][0]
+    wire.receive_request(socket)
+    assert finite.call_count == 2
+    request["data"][0, 0] = np.nan
+    with pytest.raises(wire.ZmqProtocolError, match="finite"):
+        wire.send_request(socket, request)
+    assert socket.send_multipart.call_count == 1
+    with pytest.raises(wire.ZmqProtocolError, match="finite"):
+        wire.receive_request(_ReceivingSocket(_event_frames(request["data"].tobytes())))
+
+
 def _round_trip_request(message):
     decoded = wire.decode_message(wire.encode_message(message))
     assert wire.validate_request_message(decoded) is decoded

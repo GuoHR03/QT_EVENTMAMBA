@@ -16,6 +16,7 @@ from backend.pointnet_sampling import pointnet_fps_inputs
 
 BENCHMARKS = {
     "payload_build_50k_ms": 30.0,
+    "payload_crop_270k_ms": 30.0,
     "window_slice_50k_ms": 12.0,
     "window_slice_fragmented_50k_ms": 30.0,
     "adaptive_coalesce_10_us": 250.0,
@@ -45,6 +46,7 @@ def _median_duration(operation, repeats, scale):
 
 def run_benchmarks(repeats=7):
     events = _events()
+    dense = _events(270000)
     rng = np.random.default_rng(12345)
     points = rng.random((1024, 3), dtype=np.float32)
 
@@ -86,21 +88,15 @@ def run_benchmarks(repeats=7):
             target = queue.Queue(maxsize=10)
             first = InferenceWindow(sample, None, 0, ready_at=base + 0.001)
             for index in range(10):
-                target.put_nowait(
-                    InferenceWindow(
-                        sample,
-                        None,
-                        0,
-                        ready_at=base + 0.002 + index * 0.001,
-                    )
-                )
+                latest = InferenceWindow(sample, None, 0, ready_at=base + 0.002 + index * 0.001)
+                target.put_nowait(latest)
             consumer = AdaptiveInferenceQueueConsumer(
                 target,
                 stop_signal,
                 clock=lambda: base + 0.02,
             )
-            consumer.select(first)
-            if consumer.dropped_windows != 10:
+            selected = consumer.select(first)
+            if selected is not latest or not target.empty():
                 raise RuntimeError("adaptive queue benchmark did not coalesce")
 
     return {
@@ -108,6 +104,9 @@ def run_benchmarks(repeats=7):
             lambda: pointnet_fps_inputs(points, starts=(7, 15, 23)), repeats, 1000.0
         ),
         "payload_build_50k_ms": _median_duration(build_payload, repeats, 1000.0),
+        "payload_crop_270k_ms": _median_duration(
+            lambda: build_inference_payload(dense, 640, 480, rng=rng), repeats, 1000.0
+        ),
         "window_slice_50k_ms": _median_duration(slice_windows, repeats, 1000.0),
         "window_slice_fragmented_50k_ms": _median_duration(
             slice_fragmented_windows, repeats, 1000.0
